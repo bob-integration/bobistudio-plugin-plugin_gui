@@ -1,0 +1,57 @@
+{
+  "license": "GPL-3.0-or-later",
+  "type": "plugin_gui",
+  "label": "Interfaces natives LV2",
+  "runtime": "docker",
+  "image": "gui",
+  "lv2_volume": true,
+  "state_volume": true,
+  "version": "0.1.0",
+  "description": "Montre l'interface NATIVE des plugins LV2 des consoles audio, à la demande, dans un panneau de la page de la console. Un conteneur sert toutes les consoles qui l'atteignent ; une seule interface ouverte à la fois par console. Réglage par les ports seuls, à travers l'API de contrôle de la console : jamais dans son fil audio.",
+  "badge": {
+    "label": "Interfaces",
+    "class": "mode-plugin-gui",
+    "oklch": "0.78 0.05 200"
+  },
+  "video_format": false,
+  "script_template": "script.py",
+  "files": [
+    {"src": "src/__init__.py", "dest": "plugin_gui/__init__.py"},
+    {"src": "src/sessions.py", "dest": "plugin_gui/sessions.py"},
+    {"src": "src/rfb.py", "dest": "plugin_gui/rfb.py"},
+    {"src": "src/link.py", "dest": "plugin_gui/link.py"},
+    {"src": "src/service.py", "dest": "plugin_gui/service.py"}
+  ],
+  "nav": {
+    "section": "composition",
+    "label": "Composition",
+    "route": "/composition",
+    "order": 51
+  },
+  "resources": {
+    "cores": 2,
+    "memory": 1536,
+    "pin": false
+  },
+  "deploy_defaults": {
+    "max_sessions": 4,
+    "poll_hz": 25
+  },
+  "config_schema": [
+    {"key": "max_sessions", "type": "number", "label": "Interfaces ouvertes à la fois", "min": 1, "max": 8, "default": 4,
+     "help": "Toutes consoles confondues. Chaque interface ouverte coûte un affichage, l'interface elle-même et sa capture : 2 à 15 % d'un cœur et environ 150 Mo mesurés. Une console n'en ouvre jamais plus d'une."},
+    {"key": "poll_hz", "type": "number", "label": "Relecture des valeurs (par seconde)", "min": 5, "max": 60, "default": 25,
+     "help": "Combien de fois par seconde la valeur des ports est relue dans la console (mesures, réglages faits ailleurs). Plus haut : des aiguilles plus fluides, un peu plus de travail pour la console."}
+  ],
+  "control": {
+    "endpoints": ["/status", "/catalog"],
+    "read_endpoints": ["/status", "/catalog"]
+  },
+  "ui": {
+    "control_html": "control.html",
+    "control_js": "control.js",
+    "control_css": "control.css",
+    "viewer_js": "viewer.js",
+    "viewer_css": "viewer.css"
+  }
+}

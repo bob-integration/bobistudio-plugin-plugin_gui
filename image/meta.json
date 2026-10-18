@@ -1,0 +1,13 @@
+{
+  "version": "0.1.0",
+  "date": "2026-10-18",
+  "image_tag": "bobi-gui:0.1.0",
+  "changes": {
+    "Création de l'image (0.1.0)": [
+      "Fine couche FROM bobi-compute (BASE_IMAGE réécrit au staging vers l'image_tag compute courant, comme compute-gpu) : Xvfb, x11vnc, xkb, libsuil, Mesa llvmpipe (OpenGL logiciel : DPF, robtk, LSP), libGLU et les bibliothèques X client des interfaces ; bobi_ui_host compilé dans un étage builder (les paquets -dev ne vont pas dans l'image).",
+      "Mesuré sur dell-1 le 2026-10-18 : bobi-gui 540 Mo dont 234 Mo de couche propre au-dessus de bobi-compute:0.63 (306 Mo). Le prototype estimait la pile graphique à 349 Mo : noVNC + websockify (111 Mo) ne sont pas embarqués — l'image part re-encodée par le service, relayée par l'orchestrateur.",
+      "AUCUN plugin dans l'image : la bibliothèque distribuée par l'orchestrateur est montée en lecture seule (lv2_volume).",
+      "node_only : construite sur le nœud qui portera le conteneur (capacité « gui »), jamais poussée à la flotte ; tag commun dans le réglage gui_image."
+    ]
+  }
+}

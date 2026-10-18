@@ -1,0 +1,576 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 BOBI SAS, France
+"""plugin_gui service: native LV2 interfaces, on demand, for every console that reaches this container.
+
+    :8082 (control, joined by the orchestrator only — never a VNC port on the network)
+      GET  /status            sessions, catalog size, limits                      (manifest: read_endpoints)
+      GET  /catalog           plugins whose interface can be shown {uri: {name, external}}   (read_endpoints)
+      POST /open              {console, console_ip, element, path, uri, user} -> {sid, w, h, replaced}
+      POST /heartbeat         {sid, console} -> {ok} | 410 {closed}
+      POST /close             {sid, console}
+      GET  /view?sid=&console=    the picture (src/rfb.py wire format), HTTP/1.0 close-delimited
+      POST /input?sid=&console=   pointer / keyboard events (src/rfb.py)
+    The last five are NOT declared in the manifest: the generic plugin proxy refuses them; they are reached only
+    through the orchestrator's /api/containers/<console>/native-gui/… routes (app/native_gui.py), which check the
+    session, the right (plugins.operate) and the console, and set `console` / `console_ip` themselves.
+    :8080 metrics {fps: 0, sessions, …}
+
+Per session, started at /open and stopped at close / heartbeat loss / replacement (nothing runs otherwise):
+    Xvfb :N (confined)  ->  bobi_ui_host run <uri> (confined, the interface)  ->  x11vnc on a unix socket
+    (confined)  ->  Capture (src/rfb.py)  ->  /view.   And Link (src/link.py): ports <-> console.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from . import link as lk, rfb, sessions as ss
+except ImportError:
+    import link as lk
+    import rfb
+    import sessions as ss
+
+UI_HOST = "/usr/local/bin/bobi_ui_host"
+XVFB, X11VNC = "/usr/bin/Xvfb", "/usr/bin/x11vnc"
+RUN = "/run/plugin_gui"
+# Home of every interface (the only place they may write): on the persistent state volume (manifest state_volume)
+# when there is one, so that what an interface remembers (LSP: its first-run dialog, once per version) survives
+# a recreation; the container's /run otherwise.
+HOME = "/var/lib/bobi/ui_home" if os.path.isdir("/var/lib/bobi") else RUN + "/home"
+LV2_PATH = os.environ.get("BOBI_LV2_PATH", "/usr/local/lib/lv2")
+DISPLAY_BASE = 20
+SCREEN = "1920x1200x24+32"       # x24+32: a packed 24 bpp buffer gives skewed captures (prototype)
+UI_UID, DISPLAY_UID = 64991, 64992
+READY_TIMEOUT_S = 15.0
+X11VNC_OPTS = ["-defer", "5", "-wait", "5", "-nonap"]   # ~25 ms -> ~14 ms gesture to picture (prototype)
+VIEW_IDLE_S = 1.0
+
+
+def log(msg):
+    print("plugin_gui: %s" % msg, flush=True)
+
+
+class Runtime:
+    """Everything one session runs. Owned by the Launcher."""
+
+    def __init__(self):
+        self.procs = []
+        self.ui = None
+        self.cap = None
+        self.link = None
+        self.size = (0, 0)
+        self.viewer = 0                 # generation of the attached viewer (a new GET replaces the old one)
+        self.lock = threading.Lock()
+        self.dir = None
+        self.frames = 0
+        self.bytes = 0
+
+
+class Spawner:
+    """Every child is started from THIS long-lived thread. The sandbox sets PR_SET_PDEATHSIG, and the kernel sends
+    that signal when the parent THREAD exits, not the process: a child started from an HTTP request thread was
+    killed the moment the request returned (measured 2026-10-18: every interface closed itself ~0 s after /open)."""
+
+    def __init__(self):
+        import queue
+        self.q = queue.Queue()
+        threading.Thread(target=self._run, name="spawner", daemon=True).start()
+
+    def _run(self):
+        while True:
+            args, kw, box, ev = self.q.get()
+            try:
+                box.append(subprocess.Popen(args, **kw))
+            except Exception as e:                                    # noqa: BLE001
+                box.append(e)
+            ev.set()
+
+    def popen(self, args, **kw):
+        box, ev = [], threading.Event()
+        self.q.put((args, kw, box, ev))
+        ev.wait()
+        if isinstance(box[0], Exception):
+            raise box[0]
+        return box[0]
+
+
+class Launcher:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.mgr = None                 # set by Service
+        self.spawner = Spawner()
+
+    def _spawn(self, rt, args, **kw):
+        p = self.spawner.popen(args, start_new_session=True, **kw)
+        rt.procs.append(p)
+        return p
+
+    def start(self, s):
+        rt = s.rt = Runtime()
+        disp = DISPLAY_BASE + s.slot
+        rt.dir = "%s/s%d" % (RUN, s.slot)
+        shutil.rmtree(rt.dir, ignore_errors=True)
+        os.makedirs(rt.dir, mode=0o750)
+        os.chown(rt.dir, DISPLAY_UID, DISPLAY_UID)
+        for stale in ("/tmp/.X11-unix/X%d" % disp, "/tmp/.X%d-lock" % disp):
+            try:
+                os.unlink(stale)
+            except OSError:
+                pass
+        xlog = open(rt.dir + "/display.log", "ab")
+        self._spawn(rt, [UI_HOST, "confine", "/tmp:" + rt.dir, XVFB, ":%d" % disp, "-screen", "0", SCREEN,
+                         "-nolisten", "tcp", "-nolisten", "local", "-noreset"],
+                    stdout=xlog, stderr=subprocess.STDOUT, env={"PATH": "/usr/bin:/bin"})
+        sock = "/tmp/.X11-unix/X%d" % disp
+        t_end = time.monotonic() + 5
+        while not os.path.exists(sock):
+            if time.monotonic() > t_end or rt.procs[-1].poll() is not None:
+                raise RuntimeError("display_failed")
+            time.sleep(0.02)
+        env = {"LV2_PATH": LV2_PATH, "DISPLAY": ":%d" % disp, "HOME": HOME, "TMPDIR": HOME,
+               "LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe", "LP_NUM_THREADS": "1"}
+        rt.ui = self._spawn(rt, [UI_HOST, "run", s.uri, HOME], env=env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        threading.Thread(target=self._ui_stderr, args=(s, rt.ui), daemon=True).start()
+        ready = self._wait_ready(rt.ui)
+        if not ready[0]:
+            raise RuntimeError(ready[1])
+        rt.size = ready[1]
+        vsock = rt.dir + "/vnc.sock"
+        self._spawn(rt, [UI_HOST, "confine", rt.dir, X11VNC, "-display", ":%d" % disp, "-rfbport", "0",
+                         "-unixsock", vsock, "-forever", "-shared", "-nopw", "-quiet", "-nocursor", "-nobell",
+                         "-noclipboard", "-nosetclipboard", "-nowf"] + X11VNC_OPTS,
+                    stdout=xlog, stderr=subprocess.STDOUT, env={"PATH": "/usr/bin:/bin"})
+        rt.cap = rfb.Capture(vsock, log=lambda m: log("%s: %s" % (s.console, m)))
+        rt.cap.connect(timeout=5.0)
+        rt.cap.set_ui(*rt.size)
+        threading.Thread(target=rt.cap.run, name="cap-%d" % s.slot, daemon=True).start()
+        rt.link = lk.Link(s.console_ip, s.element_id, s.element_path, s.uri, push=lambda k, v: self._push(rt, k, v),
+                          ended=lambda reason: self.mgr.end(s, reason), log=lambda m: log("%s: %s" % (s.console, m)),
+                          poll_s=1.0 / max(5, min(60, float(self.cfg.get("poll_hz", 25)))))
+        try:
+            values = rt.link.describe()
+        except LookupError as e:
+            raise RuntimeError(str(e))
+        rt.link.apply_values(values)
+        threading.Thread(target=rt.link.poll_loop, name="poll-%d" % s.slot, daemon=True).start()
+        threading.Thread(target=rt.link.set_loop, name="set-%d" % s.slot, daemon=True).start()
+        threading.Thread(target=self._ui_stdout, args=(s, rt), daemon=True).start()
+        log("console %s: %s opened by %s (display :%d, %dx%d)" % (s.console, s.uri, s.user, disp, *rt.size))
+
+    def _wait_ready(self, p):
+        """First line of the interface: `ready W H` or `err code text`."""
+        t_end = time.monotonic() + READY_TIMEOUT_S
+        buf = b""
+        while time.monotonic() < t_end:
+            if p.poll() is not None and not buf:
+                return False, "ui_exited"
+            import select
+            r, _, _ = select.select([p.stdout], [], [], 0.2)
+            if not r:
+                continue
+            c = os.read(p.stdout.fileno(), 1)
+            if not c:
+                return False, "ui_exited"
+            if c != b"\n":
+                buf += c
+                continue
+            line = buf.decode("utf-8", "replace").split()
+            buf = b""
+            if line[:1] == ["ready"] and len(line) == 3:
+                return True, (int(line[1]), int(line[2]))
+            if line[:1] == ["size"]:
+                continue
+            if line[:1] == ["err"]:
+                return False, "ui_" + (line[1] if len(line) > 1 else "error")
+        return False, "ui_timeout"
+
+    def _push(self, rt, sym, v):
+        try:
+            rt.ui.stdin.write(("v %s %.9g\n" % (sym, v)).encode())
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def _ui_stdout(self, s, rt):
+        f = rt.ui.stdout
+        buf = b""
+        while True:
+            try:
+                c = os.read(f.fileno(), 4096)
+            except OSError:
+                c = b""
+            if not c:
+                break
+            buf += c
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                w = line.decode("utf-8", "replace").split()
+                if len(w) == 3 and w[0] == "w":
+                    try:
+                        rt.link.from_ui(w[1], float(w[2]))
+                    except ValueError:
+                        pass
+                elif len(w) == 3 and w[0] == "size":
+                    try:
+                        rt.size = (int(w[1]), int(w[2]))
+                        rt.cap.set_ui(*rt.size)
+                    except ValueError:
+                        pass
+        self.mgr.end(s, "ui_closed")
+
+    def _ui_stderr(self, s, p):
+        for line in p.stderr:
+            t = line.decode("utf-8", "replace").rstrip()
+            if t and "sync.json" not in t:
+                log("%s ui: %s" % (s.console, t[:200]))
+
+    def stop(self, s, reason):
+        rt = s.rt
+        if rt is None:
+            return
+        if rt.link:
+            rt.link.stop()
+        if rt.ui and rt.ui.poll() is None:
+            try:
+                rt.ui.stdin.write(b"q\n")              # clean teardown (LSP saves its configuration)
+                rt.ui.stdin.close()
+                rt.ui.wait(1.0)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+        if rt.cap:
+            rt.cap.stop()
+        for p in reversed(rt.procs):
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        t_end = time.monotonic() + 1.0
+        for p in rt.procs:
+            try:
+                p.wait(max(0.0, t_end - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        rt.cap = rt.link = rt.ui = None              # the session, its link and its capture form a cycle: break it
+        import gc
+        gc.collect()                                  # the framebuffer (9 MB) goes now, not at the next GC pass
+        if rt.dir:
+            if reason not in ("closed", "replaced", "heartbeat", "shutdown"):
+                # an end nobody asked for: what the display stack said is the only trace left
+                try:
+                    with open(rt.dir + "/display.log", "rb") as f:
+                        tail = f.read()[-600:].decode("utf-8", "replace").strip()
+                    if tail:
+                        log("console %s: display log: %s" % (s.console, tail.replace("\n", " | ")))
+                except OSError:
+                    pass
+            shutil.rmtree(rt.dir, ignore_errors=True)
+        log("console %s: %s closed (%s)" % (s.console, s.uri, reason))
+
+
+class Catalog:
+    """Plugins whose interface can be shown, listed by bobi_ui_host IN its sandbox; re-read when the library
+    changes (mtime of the LV2 folder, checked at most every 30 s)."""
+
+    def __init__(self):
+        self.data = {"plugins": {}, "unusable": {}, "error": None}
+        self.mtime = None
+        self.t = 0.0
+        self.lock = threading.Lock()
+
+    def get(self):
+        now = time.monotonic()
+        with self.lock:
+            if now - self.t < 30 and self.mtime is not None:
+                return self.data
+            self.t = now
+            try:
+                m = max(os.stat(LV2_PATH).st_mtime, *[os.stat(os.path.join(LV2_PATH, d)).st_mtime
+                                                       for d in os.listdir(LV2_PATH)] or [0])
+            except OSError:
+                m = 0
+            if m == self.mtime:
+                return self.data
+            self.mtime = m
+            try:
+                out = subprocess.run([UI_HOST, "list"], env={"LV2_PATH": LV2_PATH}, capture_output=True, timeout=60)
+                plugins, unusable = {}, {}
+                for line in out.stdout.decode("utf-8", "replace").splitlines():
+                    try:
+                        j = json.loads(line)
+                    except ValueError:
+                        continue
+                    if j.get("usable"):
+                        plugins[j["uri"]] = {"name": j.get("name") or j["uri"], "external": bool(j.get("external"))}
+                    else:
+                        unusable[j["uri"]] = {"reason": j.get("reason"), "missing": j.get("missing")}
+                self.data = {"plugins": plugins, "unusable": unusable, "error": None if out.returncode == 0
+                             else "list_failed_%d" % out.returncode}
+            except (OSError, subprocess.TimeoutExpired) as e:
+                self.data = {"plugins": {}, "unusable": {}, "error": "list_failed: %s" % e}
+            return self.data
+
+
+class Service:
+    def __init__(self, cfg, version):
+        self.cfg, self.version = cfg, version
+        self.launcher = Launcher(cfg)
+        self.mgr = ss.SessionManager(self.launcher, max_sessions=int(cfg.get("max_sessions", ss.DEFAULT_MAX_SESSIONS)),
+                                     log=log)
+        self.launcher.mgr = self.mgr
+        self.catalog = Catalog()
+        self.t0 = time.monotonic()
+
+    def prepare(self):
+        os.makedirs(RUN, exist_ok=True)
+        os.makedirs(HOME, exist_ok=True)
+        os.chown(HOME, UI_UID, UI_UID)
+        os.chmod(HOME, 0o700)
+        os.makedirs("/tmp/.X11-unix", exist_ok=True)
+        os.chmod("/tmp/.X11-unix", 0o1777)
+        threading.Thread(target=self._reaper, name="reaper", daemon=True).start()
+        threading.Thread(target=self.catalog.get, name="catalog", daemon=True).start()
+
+    def _reaper(self):
+        while True:
+            time.sleep(1.0)
+            try:
+                self.mgr.reap()
+            except Exception as e:                                    # noqa: BLE001
+                log("reaper: %s" % e)
+
+    # -- control API: (code, json)
+    def get(self, path, q):
+        if path == "/status":
+            st = self.mgr.status()
+            with self.mgr.lock:
+                live = list(self.mgr.by_sid.values())
+            for row, s in zip(st["sessions"], live):
+                rt = s.rt
+                if rt and rt.link:
+                    row.update(size=list(rt.size), frames=rt.frames, bytes=rt.bytes, viewer=bool(rt.viewer),
+                               sets=rt.link.sets_posted, polls=rt.link.polls, pushed=rt.link.pushed, link_errors=rt.link.errors,
+                               last_set_ms=rt.link.last_set_ms)
+            c = self.catalog.data
+            st.update(version=self.version, catalog_count=len(c["plugins"]), catalog_error=c["error"],
+                      uptime_s=round(time.monotonic() - self.t0))
+            return 200, st
+        if path == "/catalog":
+            c = self.catalog.get()
+            return 200, {"plugins": c["plugins"], "unusable": c["unusable"], "error": c["error"]}
+        return 404, {"error": "not_found"}
+
+    def post(self, path, body):
+        body = body if isinstance(body, dict) else {}
+        console = str(body.get("console") or "")
+        if path == "/open":
+            need = ("console", "console_ip", "element", "path", "uri")
+            if any(not isinstance(body.get(k), str) or not body.get(k) for k in need):
+                return 400, {"error": "bad_request"}
+            if body["uri"] not in self.catalog.get()["plugins"]:
+                return 404, {"error": "no_native_ui", "uri": body["uri"]}
+            try:
+                s, replaced = self.mgr.open(console, body["console_ip"], body["element"], body["path"], body["uri"],
+                                            str(body.get("user") or "?"))
+            except ss.Busy:
+                return 503, {"error": "busy", "max_sessions": self.mgr.max_sessions}
+            except Exception as e:                                    # noqa: BLE001
+                log("console %s: %s could not open: %s" % (console, body["uri"], e))
+                return 502, {"error": "start_failed", "reason": str(e)[:120]}
+            return 200, {"sid": s.sid, "w": s.rt.size[0], "h": s.rt.size[1], "replaced": replaced,
+                         "name": self.catalog.data["plugins"].get(s.uri, {}).get("name") or s.uri}
+        sid = str(body.get("sid") or "")
+        if path == "/heartbeat":
+            if self.mgr.heartbeat(sid, console):
+                return 200, {"ok": True}
+            return 410, {"ok": False, "closed": self.mgr.closed_info(sid, console) or {"reason": "unknown"}}
+        if path == "/close":
+            return 200, {"ok": self.mgr.close(sid, console)}
+        return 404, {"error": "not_found"}
+
+    # -- streams
+    def view(self, q, write):
+        """Writes frames until the session ends or the client goes. `write(bytes)` raises when the client is gone."""
+        sid, console = q.get("sid", ""), q.get("console", "")
+        s = self.mgr.get(sid, console)
+        if s is None or s.rt is None or s.rt.cap is None:
+            write(rfb.closed_frame(self.mgr.closed_info(sid, console) or {"reason": "unknown"}))
+            return
+        rt = s.rt
+        with rt.lock:
+            rt.viewer += 1
+            me = rt.viewer
+        cap = rt.cap
+        name = self.catalog.data["plugins"].get(s.uri, {}).get("name") or s.uri
+        write(rfb.frame(rfb.T_HELLO, payload=json.dumps({"w": rt.size[0], "h": rt.size[1], "uri": s.uri,
+                                                          "name": name}).encode()))
+        cap.mark_all()
+        cap.want.set()
+        size = rt.size
+        lossy, t_last = None, time.monotonic()
+        try:
+            while True:
+                if rt.viewer != me:
+                    return                                   # another viewer took over (page reloaded)
+                if s.state == "closed" or cap.stopped:
+                    write(rfb.closed_frame(s.closed or {"reason": "ended"}))
+                    return
+                if rt.size != size:
+                    size = rt.size
+                    write(rfb.frame(rfb.T_SIZE, w=size[0], h=size[1]))
+                rects = cap.take(0.1)
+                now = time.monotonic()
+                if not rects:
+                    if lossy and now - t_last > rfb.REFINE_AFTER_S:
+                        x, y, w, h = lossy
+                        lossy = None
+                        with cap.lock:
+                            rects = cap_rect(cap, x, y, w, h)
+                        for x, y, w, h, raw in rects:
+                            t, data = rfb.encode(x, y, w, h, raw, lossless=True)
+                            write(rfb.frame(t, x, y, w, h, data))
+                            rt.frames += 1
+                            rt.bytes += len(data)
+                        t_last = now
+                    elif now - t_last > VIEW_IDLE_S:
+                        write(rfb.frame(rfb.T_KEEPALIVE))
+                        t_last = now
+                    continue
+                for x, y, w, h, raw in rects:
+                    t, data = rfb.encode(x, y, w, h, raw)
+                    if t == rfb.T_JPEG:
+                        lossy = _union(lossy, (x, y, w, h))
+                    write(rfb.frame(t, x, y, w, h, data))
+                    rt.frames += 1
+                    rt.bytes += len(data)
+                t_last = now
+        finally:
+            with rt.lock:
+                if rt.viewer == me:
+                    rt.viewer = 0
+                    cap.want.clear()
+
+    def input(self, q, body):
+        s = self.mgr.get(q.get("sid", ""), q.get("console", ""))
+        if s is None or s.rt is None or s.rt.cap is None:
+            return 410
+        w, h = s.rt.size
+        for ev in rfb.parse_input(body):
+            if ev[0] == "ptr":
+                s.rt.cap.pointer(ev[1], min(ev[2], max(0, w - 1)), min(ev[3], max(0, h - 1)))
+            else:
+                s.rt.cap.key(ev[1], ev[2])
+        return 204
+
+    def metrics(self):
+        st = self.mgr.status()
+        return {"fps": 0, "frame_index": 0, "plugin_version": self.version, "sessions": len(st["sessions"]),
+                "max_sessions": st["max_sessions"], "catalog_count": len(self.catalog.data["plugins"]),
+                "catalog_error": self.catalog.data["error"]}
+
+
+def cap_rect(cap, x, y, w, h):
+    """Raw bytes of one area of the capture (lock held by the caller)."""
+    x, y = max(0, x), max(0, y)
+    w, h = min(w, cap.ui[0] - x), min(h, cap.ui[1] - y)
+    if w <= 0 or h <= 0:
+        return []
+    stride, rw = cap.W * 4, w * 4
+    buf = bytearray(w * h * 4)
+    for r in range(h):
+        o = (y + r) * stride + x * 4
+        buf[r * rw:(r + 1) * rw] = cap.fb[o:o + rw]
+    return [(x, y, w, h, bytes(buf))]
+
+
+def _union(a, b):
+    if a is None:
+        return b
+    x0, y0 = min(a[0], b[0]), min(a[1], b[1])
+    x1, y1 = max(a[0] + a[2], b[0] + b[2]), max(a[1] + a[3], b[1] + b[3])
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _query(path):
+    if "?" not in path:
+        return path, {}
+    p, qs = path.split("?", 1)
+    from urllib.parse import parse_qsl
+    return p, dict(parse_qsl(qs))
+
+
+def serve(svc, port=8082, metrics_port=8080):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, code, obj):
+            b = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            path, q = _query(self.path)
+            if path == "/view":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+
+                def write(b):
+                    self.wfile.write(b)
+                    self.wfile.flush()
+                try:
+                    svc.view(q, write)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                self.close_connection = True
+                return
+            code, obj = svc.get(path, q)
+            self._json(code, obj)
+
+        def do_POST(self):
+            path, q = _query(self.path)
+            n = min(int(self.headers.get("Content-Length") or 0), 1 << 16)
+            raw = self.rfile.read(n) if n else b""
+            if path == "/input":
+                code = svc.input(q, raw)
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                return self._json(400, {"error": "bad_json"})
+            code, obj = svc.post(path, body)
+            self._json(code, obj)
+
+    class M(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            b = json.dumps(svc.metrics()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+    ThreadingHTTPServer.daemon_threads = True
+    ctl = ThreadingHTTPServer(("", port), H)
+    met = ThreadingHTTPServer(("", metrics_port), M)
+    threading.Thread(target=met.serve_forever, name="metrics", daemon=True).start()
+    return ctl

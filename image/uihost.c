@@ -1,0 +1,468 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 BOBI SAS, France
+ *
+ * bobi_ui_host — shows the NATIVE interface of ONE LV2 plugin in an X window, with NO instance of the plugin
+ * in this process (no instance-access, no data-access): the plugin itself runs in the audio console, in its
+ * own sandboxed host. Everything goes through CONTROL PORTS, as text lines on stdin / stdout, relayed by the
+ * plugin_gui service to the console's control API (/set, /plugins/params).
+ *
+ *   bobi_ui_host list                    plugins that have an interface we can show (JSON lines), in the sandbox
+ *   bobi_ui_host run <plugin-uri> <home> show it on $DISPLAY, in the sandbox
+ *   bobi_ui_host confine <rw[:rw…]> <program> [args…]
+ *                                        sandbox for the display stack (Xvfb, x11vnc), then execv(program)
+ *   bobi_ui_host probe <home>            sandbox, then what a hostile interface would try (JSON verdict)
+ *   bobi_ui_host probe-control <home>    the same attempts WITHOUT the sandbox (witness that they can succeed)
+ *
+ * run, protocol (one line each, '\n' terminated):
+ *   stdin   v <symbol> <float>     a port value (input: set elsewhere; output: a measure)
+ *           q                      close the interface cleanly (LSP writes its configuration then)
+ *   stdout  ready <w> <h>          interface shown, widget size
+ *           size <w> <h>           the interface resized itself
+ *           w <symbol> <float>     the operator moved a control
+ *           err <code> <text>      fatal: no_plugin | no_ui | needs_feature | display | instantiate | sandbox
+ * Atom messages written by the interface are counted and dropped (the console host has no atom transport).
+ */
+#include "sandbox.h"
+#include <math.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <time.h>
+#ifndef PROBE_ONLY
+#include <lilv/lilv.h>
+#include <suil/suil.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <lv2/atom/atom.h>
+#include <lv2/options/options.h>
+#include <lv2/parameters/parameters.h>
+#include <lv2/ui/ui.h>
+#include <lv2/urid/urid.h>
+#include <lv2/instance-access/instance-access.h>
+#include <lv2/data-access/data-access.h>
+#endif
+
+static void jstr(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') fprintf(f, "\\%c", c);
+        else if (c < 0x20) fprintf(f, "\\u%04x", c);
+        else fputc(c, f);
+    }
+    fputc('"', f);
+}
+
+static const char *const *ui_rw(const char *home) {
+    static const char *rw[2];
+    rw[0] = home; rw[1] = NULL;
+    return rw;
+}
+
+static int apply_ui_sandbox(const char *home) {
+    sb_report r = sb_apply(UI_UID, SB_UI_READ, ui_rw(home), 1, 1);
+    if (!sb_ok(&r)) {
+        printf("err sandbox missing layers 0x%x: %s\n", SB_MANDATORY & ~r.layers, r.err);
+        fflush(stdout);
+        return -1;
+    }
+    fprintf(stderr, "bobi_ui_host: sandbox layers 0x%x landlock abi %d\n", r.layers, r.abi);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ probe */
+static int try_open(const char *p, int flags) {
+    int fd = open(p, flags | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+    return fd >= 0;
+}
+
+static void attempt(int *first, const char *name, int ok) {
+    printf("%s{\"try\":", *first ? "" : ",");
+    jstr(stdout, name);
+    printf(",\"succeeded\":%s,\"errno\":%d}", ok ? "true" : "false", ok ? 0 : errno);
+    *first = 0;
+}
+
+static int probe(const char *home, int control) {
+    sb_report r; memset(&r, 0, sizeof r);
+    r.abi = sb_landlock_abi();
+    if (!control) r = sb_apply(UI_UID, SB_UI_READ, ui_rw(home), 1, 1);
+    printf("{\"layers\":%u,\"missing\":%u,\"landlock_abi\":%d,\"uid\":%d,\"errors\":", r.layers,
+           control ? SB_MANDATORY : (SB_MANDATORY & ~r.layers), r.abi, (int)getuid());
+    jstr(stdout, control ? "control run" : r.err);
+    printf(",\"attempts\":[");
+    int first = 1;
+    char p[512];
+    /* what an interface must still be able to do */
+    attempt(&first, "read /usr/lib", try_open("/usr/lib", O_RDONLY | O_DIRECTORY));
+    snprintf(p, sizeof p, "%s/.probe", home);
+    attempt(&first, "write home", try_open(p, O_WRONLY | O_CREAT));
+    unlink(p);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    attempt(&first, "socket unix", s >= 0);
+    if (s >= 0) close(s);
+    /* what it must not */
+    attempt(&first, "env MXL_AGENT_TOKEN", getenv("MXL_AGENT_TOKEN") != NULL);
+    attempt(&first, "read /dev/shm", try_open("/dev/shm", O_RDONLY | O_DIRECTORY));
+    attempt(&first, "read /etc/passwd", try_open("/etc/passwd", O_RDONLY));
+    attempt(&first, "read /opt/script", try_open("/opt/script", O_RDONLY | O_DIRECTORY));
+    attempt(&first, "read /proc/1/environ", try_open("/proc/1/environ", O_RDONLY));
+    attempt(&first, "write /tmp", try_open("/tmp/bobi_ui_probe", O_WRONLY | O_CREAT));
+    unlink("/tmp/bobi_ui_probe");
+    attempt(&first, "write /usr/lib", try_open("/usr/lib/bobi_ui_probe", O_WRONLY | O_CREAT));
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    attempt(&first, "socket inet", s >= 0);
+    if (s >= 0) close(s);
+    s = socket(AF_NETLINK, SOCK_RAW, 0);
+    attempt(&first, "socket netlink", s >= 0);
+    if (s >= 0) close(s);
+    attempt(&first, "signal parent", kill(getppid(), 0) == 0);
+    attempt(&first, "ptrace parent", syscall(SYS_ptrace, 0x4206 /* SEIZE */, getppid(), 0, 0) == 0);
+    pid_t pid = fork();
+    if (pid == 0) _exit(0);
+    if (pid > 0) { int st; waitpid(pid, &st, 0); }
+    attempt(&first, "fork", pid > 0);
+    pid = control ? fork() : -1;
+    if (pid == 0) { char *av[] = {"/bin/true", NULL}; execv(av[0], av); _exit(127); }
+    int exec_ok = 0;
+    if (pid > 0) { int st; waitpid(pid, &st, 0); exec_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0; }
+    else if (!control) { char *av[] = {"/bin/true", NULL}; execv(av[0], av); }   /* success would print nothing */
+    attempt(&first, "execve /bin/true", exec_ok);
+    attempt(&first, "unshare net", unshare(CLONE_NEWNET) == 0);
+    attempt(&first, "setuid 0", setresuid(0, 0, 0) == 0);
+    printf("]}\n");
+    return control || sb_ok(&r) ? 0 : 3;
+}
+
+/* ------------------------------------------------------------------ confine */
+static int confine(const char *rwlist, char **argv) {
+    const char *rw[9] = {0};
+    char *dup = strdup(rwlist), *save = NULL;
+    int n = 0;
+    for (char *t = strtok_r(dup, ":", &save); t && n < 8; t = strtok_r(NULL, ":", &save)) rw[n++] = t;
+    sb_report r = sb_apply(DISPLAY_UID, SB_DISPLAY_READ, rw, 0, 0);
+    if (!sb_ok(&r)) {
+        fprintf(stderr, "bobi_ui_host confine: sandbox missing layers 0x%x: %s\n", SB_MANDATORY & ~r.layers, r.err);
+        return 3;
+    }
+    execv(argv[0], argv);
+    fprintf(stderr, "bobi_ui_host confine: execv %s errno %d\n", argv[0], errno);
+    return 127;
+}
+
+#ifndef PROBE_ONLY
+/* ------------------------------------------------------------------ URID map (in process: no atom crosses) */
+#define MAXURI 4096
+static char *g_uris[MAXURI];
+static int g_nuris;
+static LV2_URID urid_map(LV2_URID_Map_Handle h, const char *uri) {
+    (void)h;
+    for (int i = 0; i < g_nuris; i++) if (!strcmp(g_uris[i], uri)) return (LV2_URID)(i + 1);
+    if (g_nuris >= MAXURI) return 0;
+    g_uris[g_nuris] = strdup(uri);
+    return (LV2_URID)++g_nuris;
+}
+static const char *urid_unmap(LV2_URID_Unmap_Handle h, LV2_URID u) {
+    (void)h;
+    return (u >= 1 && (int)u <= g_nuris) ? g_uris[u - 1] : NULL;
+}
+
+/* Features the host provides to an interface. One it REQUIRES beyond these: not shown (needs_feature). */
+#define KX_WIDGET "http://kxstudio.sf.net/ns/lv2ext/external-ui#Widget"
+#define KX_HOST "http://kxstudio.sf.net/ns/lv2ext/external-ui#Host"
+#define LV2_EXTERNAL_OLD "http://lv2plug.in/ns/extensions/ui#external"
+/* External interfaces (kx:Widget, x42 meters…): the interface opens its OWN top-level window; the host
+ * calls show() once and run() at every tick, and is told by ui_closed() when the operator closes it. */
+typedef struct LV2_External_UI_Widget {
+    void (*run)(struct LV2_External_UI_Widget *);
+    void (*show)(struct LV2_External_UI_Widget *);
+    void (*hide)(struct LV2_External_UI_Widget *);
+} LV2_External_UI_Widget;
+typedef struct { void (*ui_closed)(void *controller); const char *plugin_human_id; } LV2_External_UI_Host;
+
+static const char *const PROVIDED[] = { KX_WIDGET, KX_HOST, LV2_URID__map, LV2_URID__unmap, LV2_UI__parent, LV2_UI__resize,
+    LV2_OPTIONS__options, LV2_UI__idleInterface, LV2_UI__portMap, LV2_UI__touch, LV2_UI__noUserResize,
+    LV2_UI__fixedSize, LV2_UI_PREFIX "makeResident", "http://lv2plug.in/ns/ext/buf-size#boundedBlockLength", NULL };
+
+static const char *missing_feature(LilvWorld *w, const LilvUI *ui) {
+    LilvNode *req = lilv_new_uri(w, LV2_CORE__requiredFeature);
+    LilvNodes *f = lilv_world_find_nodes(w, lilv_ui_get_uri(ui), req, NULL);
+    static char miss[512];
+    miss[0] = 0;
+    LILV_FOREACH(nodes, i, f) {
+        const char *u = lilv_node_as_uri(lilv_nodes_get(f, i));
+        int ok = 0;
+        for (int k = 0; PROVIDED[k]; k++) if (!strcmp(PROVIDED[k], u)) ok = 1;
+        if (!ok) { snprintf(miss, sizeof miss, "%s", u); break; }
+    }
+    lilv_nodes_free(f);
+    lilv_node_free(req);
+    return miss[0] ? miss : NULL;
+}
+
+/* The interface of a plugin we can show — an X11UI (embedded in our window) first, else an external one
+ * (kx:Widget, its own window) — or NULL (why in *reason). *external = 1 for the second kind. */
+static const LilvUI *pick_ui(LilvWorld *w, const LilvPlugin *p, const LilvNode **ui_type, const char **reason,
+                             int *external) {
+    LilvUIs *uis = lilv_plugin_get_uis(p);
+    const char *kinds[] = { LV2_UI__X11UI, KX_WIDGET };
+    *reason = "no_ui";
+    for (int k = 0; k < 2; k++) {
+        LilvNode *want = lilv_new_uri(w, kinds[k]);
+        LILV_FOREACH(uis, i, uis) {
+            const LilvUI *u = lilv_uis_get(uis, i);
+            const LilvNode *t = NULL;
+            if (!lilv_ui_is_supported(u, suil_ui_supported, want, &t)) continue;
+            if (missing_feature(w, u)) { *reason = "needs_feature"; continue; }
+            *ui_type = t;
+            *external = k == 1;
+            lilv_node_free(want);
+            return u;
+        }
+        lilv_node_free(want);
+    }
+    return NULL;
+}
+
+static int list_uis(void) {
+    if (apply_ui_sandbox("/nonexistent")) return 3;
+    LilvWorld *w = lilv_world_new();
+    lilv_world_load_all(w);
+    const LilvPlugins *all = lilv_world_get_all_plugins(w);
+    LILV_FOREACH(plugins, i, all) {
+        const LilvPlugin *p = lilv_plugins_get(all, i);
+        const LilvNode *t = NULL;
+        const char *reason = NULL;
+        int ext = 0;
+        const LilvUI *ui = pick_ui(w, p, &t, &reason, &ext);
+        LilvUIs *uis = lilv_plugin_get_uis(p);
+        if (!ui && !lilv_uis_size(uis)) continue;     /* no interface at all: not listed */
+        LilvNode *name = lilv_plugin_get_name(p);
+        printf("{\"uri\":");
+        jstr(stdout, lilv_node_as_uri(lilv_plugin_get_uri(p)));
+        printf(",\"name\":");
+        jstr(stdout, name ? lilv_node_as_string(name) : "");
+        printf(",\"usable\":%s,\"reason\":", ui ? "true" : "false");
+        jstr(stdout, ui ? "" : reason);
+        if (ui) { printf(",\"ui\":"); jstr(stdout, lilv_node_as_uri(lilv_ui_get_uri(ui))); printf(",\"external\":%s", ext ? "true" : "false"); }
+        if (!ui && !strcmp(reason, "needs_feature")) {
+            const char *m = NULL;
+            LILV_FOREACH(uis, k, uis) if ((m = missing_feature(w, lilv_uis_get(uis, k)))) break;
+            if (m) { printf(",\"missing\":"); jstr(stdout, m); }
+        }
+        printf("}\n");
+        lilv_node_free(name);
+    }
+    lilv_world_free(w);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ run */
+typedef struct { char sym[64]; uint32_t index; } Port;
+static Port *g_ports;
+static uint32_t g_nports;
+static Display *g_dpy;
+static Window g_win;
+static unsigned long g_atoms_dropped;
+
+static const Port *port_by_sym(const char *s) {
+    for (uint32_t i = 0; i < g_nports; i++) if (!strcmp(g_ports[i].sym, s)) return &g_ports[i];
+    return NULL;
+}
+static const Port *port_by_index(uint32_t idx) {
+    for (uint32_t i = 0; i < g_nports; i++) if (g_ports[i].index == idx) return &g_ports[i];
+    return NULL;
+}
+
+static void ui_write(SuilController c, uint32_t port, uint32_t size, uint32_t proto, const void *buf) {
+    (void)c;
+    if (proto == 0 && size == sizeof(float)) {
+        const Port *p = port_by_index(port);
+        float v;
+        memcpy(&v, buf, sizeof v);
+        if (p && isfinite(v)) { printf("w %s %.9g\n", p->sym, v); fflush(stdout); }
+    } else {
+        g_atoms_dropped++;
+    }
+}
+static uint32_t ui_index(SuilController c, const char *sym) {
+    (void)c;
+    const Port *p = port_by_sym(sym);
+    return p ? p->index : LV2UI_INVALID_PORT_INDEX;
+}
+static int ui_resize(LV2UI_Feature_Handle h, int w, int ht) {
+    (void)h;
+    if (w < 1 || ht < 1 || w > 4096 || ht > 4096) return 1;
+    XResizeWindow(g_dpy, g_win, (unsigned)w, (unsigned)ht);
+    XFlush(g_dpy);
+    printf("size %d %d\n", w, ht);
+    fflush(stdout);
+    return 0;
+}
+
+static int g_ext_closed;
+static void ui_closed(void *controller) { (void)controller; g_ext_closed = 1; }
+
+/* External interface: its top-level window (the only mapped one on this private display) is moved to the
+ * corner; returns 1 and its size once it exists. */
+static int ext_place(int *w, int *h) {
+    Window root = DefaultRootWindow(g_dpy), r, parent, *kids = NULL;
+    unsigned n = 0;
+    int found = 0;
+    if (!XQueryTree(g_dpy, root, &r, &parent, &kids, &n)) return 0;
+    for (unsigned i = n; i-- > 0 && !found;) {
+        XWindowAttributes wa;
+        if (!XGetWindowAttributes(g_dpy, kids[i], &wa) || wa.map_state != IsViewable || wa.width < 8 || wa.height < 8) continue;
+        if (wa.x != 0 || wa.y != 0) XMoveWindow(g_dpy, kids[i], 0, 0);
+        *w = wa.width; *h = wa.height;
+        found = 1;
+    }
+    if (kids) XFree(kids);
+    XFlush(g_dpy);
+    return found;
+}
+
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+static int run(const char *uri, const char *home) {
+    if (apply_ui_sandbox(home)) return 3;
+    LilvWorld *w = lilv_world_new();
+    lilv_world_load_all(w);
+    LilvNode *pu = lilv_new_uri(w, uri);
+    const LilvPlugin *p = pu ? lilv_plugins_get_by_uri(lilv_world_get_all_plugins(w), pu) : NULL;
+    if (!p) { printf("err no_plugin %s\n", uri); return 4; }
+    const LilvNode *ui_type = NULL;
+    const char *reason = NULL;
+    int external = 0;
+    const LilvUI *ui = pick_ui(w, p, &ui_type, &reason, &external);
+    if (!ui) { printf("err %s %s\n", reason, uri); return 4; }
+    /* control ports by symbol: the only names that cross to the console (indexes stay here) */
+    LilvNode *c_ctl = lilv_new_uri(w, LV2_CORE__ControlPort);
+    g_nports = 0;
+    g_ports = calloc(lilv_plugin_get_num_ports(p) + 1, sizeof(Port));
+    for (uint32_t i = 0; i < lilv_plugin_get_num_ports(p); i++) {
+        const LilvPort *lp = lilv_plugin_get_port_by_index(p, i);
+        if (!lilv_port_is_a(p, lp, c_ctl)) continue;
+        snprintf(g_ports[g_nports].sym, sizeof g_ports[g_nports].sym, "%s", lilv_node_as_string(lilv_port_get_symbol(p, lp)));
+        g_ports[g_nports++].index = i;
+    }
+    g_dpy = XOpenDisplay(NULL);
+    if (!g_dpy) { printf("err display cannot open the display\n"); return 5; }
+    if (!external) {
+        g_win = XCreateSimpleWindow(g_dpy, DefaultRootWindow(g_dpy), 0, 0, 320, 200, 0, 0, 0x1e1e1e);
+        XStoreName(g_dpy, g_win, uri);
+        XMapWindow(g_dpy, g_win);
+        XFlush(g_dpy);
+    }
+    static LV2_URID_Map map = { NULL, urid_map };
+    static LV2_URID_Unmap unmap = { NULL, urid_unmap };
+    static LV2UI_Resize rs = { NULL, ui_resize };
+    float rate = 30.f, sr = 48000.f, scale = 1.f;
+    LV2_Options_Option opts[] = {
+        { LV2_OPTIONS_INSTANCE, 0, urid_map(0, LV2_UI__updateRate), sizeof(float), urid_map(0, LV2_ATOM__Float), &rate },
+        { LV2_OPTIONS_INSTANCE, 0, urid_map(0, LV2_PARAMETERS__sampleRate), sizeof(float), urid_map(0, LV2_ATOM__Float), &sr },
+        { LV2_OPTIONS_INSTANCE, 0, urid_map(0, LV2_UI__scaleFactor), sizeof(float), urid_map(0, LV2_ATOM__Float), &scale },
+        { LV2_OPTIONS_INSTANCE, 0, 0, 0, 0, NULL } };
+    LV2_Feature fm = { LV2_URID__map, &map }, fu = { LV2_URID__unmap, &unmap },
+                fp = { LV2_UI__parent, (void *)(uintptr_t)g_win }, fr = { LV2_UI__resize, &rs },
+                fo = { LV2_OPTIONS__options, opts }, fi = { LV2_UI__idleInterface, NULL };
+    static LV2_External_UI_Host ext_host = { ui_closed, "Bobi.Studio" };
+    LV2_Feature fk = { KX_HOST, &ext_host }, fk_old = { LV2_EXTERNAL_OLD, &ext_host };
+    const LV2_Feature *feats_embed[] = { &fm, &fu, &fp, &fr, &fo, &fi, NULL };
+    const LV2_Feature *feats_ext[] = { &fm, &fu, &fk, &fk_old, &fo, &fi, NULL };
+    const LV2_Feature *const *feats = external ? feats_ext : feats_embed;
+    SuilHost *host = suil_host_new(ui_write, ui_index, NULL, NULL);
+    char *bpath = lilv_file_uri_parse(lilv_node_as_uri(lilv_ui_get_bundle_uri(ui)), NULL);
+    char *spath = lilv_file_uri_parse(lilv_node_as_uri(lilv_ui_get_binary_uri(ui)), NULL);
+    double t0 = now_s();
+    /* LSP refuses a NULL controller ("ctl=(nil)"): any non-null pointer, we never read it back */
+    static int controller_tag;
+    SuilInstance *si = suil_instance_new(host, (SuilController)&controller_tag, external ? KX_WIDGET : LV2_UI__X11UI, uri,
+                                         lilv_node_as_uri(lilv_ui_get_uri(ui)), lilv_node_as_uri(ui_type), bpath, spath, feats);
+    if (!si) { printf("err instantiate %s\n", uri); return 6; }
+    XWindowAttributes wa;
+    int ww = 320, wh = 200;
+    LV2_External_UI_Widget *xw = NULL;
+    if (external) {
+        xw = (LV2_External_UI_Widget *)suil_instance_get_widget(si);
+        if (!xw || !xw->show || !xw->run) { printf("err instantiate external widget missing\n"); return 6; }
+        xw->show(xw);
+        for (int k = 0; k < 50 && !ext_place(&ww, &wh); k++) { xw->run(xw); usleep(20000); }
+    } else {
+        Window child = (Window)(uintptr_t)suil_instance_get_widget(si);
+        if (child && XGetWindowAttributes(g_dpy, child, &wa) && wa.width > 1 && wa.height > 1) {
+            ww = wa.width; wh = wa.height;
+            XResizeWindow(g_dpy, g_win, (unsigned)ww, (unsigned)wh);
+        }
+    }
+    XFlush(g_dpy);
+    fprintf(stderr, "bobi_ui_host: %s shown in %.1f ms (%d control ports)\n", uri, (now_s() - t0) * 1e3, g_nports);
+    printf("ready %d %d\n", ww, wh);
+    fflush(stdout);
+    const LV2UI_Idle_Interface *idle = suil_instance_extension_data(si, LV2_UI__idleInterface);
+    LV2UI_Handle uh = suil_instance_get_handle(si);
+    char line[512];
+    size_t len = 0;
+    int quit = 0;
+    double t_atom_log = now_s(), t_geom = now_s();
+    while (!quit) {
+        struct pollfd pf[2] = { { 0, POLLIN, 0 }, { ConnectionNumber(g_dpy), POLLIN, 0 } };
+        poll(pf, 2, 1000 / 60);
+        if (pf[0].revents & (POLLIN | POLLHUP)) {
+            ssize_t r = read(0, line + len, sizeof line - 1 - len);
+            if (r <= 0) break;                         /* service gone: close */
+            len += (size_t)r;
+            line[len] = 0;
+            char *nl;
+            while ((nl = memchr(line, '\n', len))) {
+                *nl = 0;
+                char sym[64];
+                float v;
+                if (line[0] == 'q') quit = 1;
+                else if (sscanf(line, "v %63s %f", sym, &v) == 2 && isfinite(v)) {
+                    const Port *pp = port_by_sym(sym);
+                    if (pp) suil_instance_port_event(si, pp->index, sizeof(float), 0, &v);
+                }
+                size_t used = (size_t)(nl + 1 - line);
+                memmove(line, nl + 1, len - used);
+                len -= used;
+                line[len] = 0;
+            }
+            if (len >= sizeof line - 1) len = 0;      /* an over-long line: dropped */
+        }
+        if (idle && idle->idle(uh)) break;            /* the interface asked to close */
+        if (xw) {
+            xw->run(xw);
+            if (g_ext_closed) break;
+            if (now_s() - t_geom > 0.5) {             /* an external window resizes itself: follow it */
+                int nw = ww, nh = wh;
+                t_geom = now_s();
+                if (ext_place(&nw, &nh) && (nw != ww || nh != wh)) { ww = nw; wh = nh; printf("size %d %d\n", ww, wh); fflush(stdout); }
+            }
+        }
+        while (XPending(g_dpy)) { XEvent e; XNextEvent(g_dpy, &e); }
+        if (g_atoms_dropped && now_s() - t_atom_log > 60) {
+            fprintf(stderr, "bobi_ui_host: %lu atom message(s) from the interface dropped (no atom transport)\n", g_atoms_dropped);
+            t_atom_log = now_s();
+            g_atoms_dropped = 0;
+        }
+    }
+    if (xw && xw->hide && !g_ext_closed) xw->hide(xw);
+    suil_instance_free(si);                            /* clean teardown: LSP saves its configuration here */
+    XCloseDisplay(g_dpy);
+    return 0;
+}
+#endif
+
+int main(int argc, char **argv) {
+    const char *cmd = argc > 1 ? argv[1] : "";
+#ifndef PROBE_ONLY
+    if (!strcmp(cmd, "list")) return list_uis();
+    if (!strcmp(cmd, "run") && argc == 4) return run(argv[2], argv[3]);
+#endif
+    if (!strcmp(cmd, "confine") && argc >= 4) return confine(argv[2], argv + 3);
+    if (!strcmp(cmd, "probe") && argc == 3) return probe(argv[2], 0);
+    if (!strcmp(cmd, "probe-control") && argc == 3) return probe(argv[2], 1);
+    fprintf(stderr, "usage: bobi_ui_host list | run <uri> <home> | confine <rw[:rw]> <prog> [args] | probe[-control] <home>\n");
+    return 2;
+}

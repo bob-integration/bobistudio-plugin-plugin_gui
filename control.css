@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* plugin_gui — container page. Theme tokens only. */
+.pgui-root { display: flex; flex-direction: column; gap: var(--space-3, 0.75rem); padding: var(--space-3, 0.75rem); }
+.pgui-lead { margin: 0; color: var(--text-muted); max-width: 60rem; }
+.pgui-kpis { display: flex; flex-wrap: wrap; gap: var(--space-3, 0.75rem); }
+.pgui-kpis > div { display: flex; flex-direction: column; padding: var(--space-2, 0.5rem) var(--space-3, 0.75rem); min-width: 8rem;
+  border: 1px solid var(--border-soft, var(--border)); border-radius: var(--radius-small, 4px); background: var(--bg-elev); }
+.pgui-kpis b { font-size: 1.4em; color: var(--text-strong, var(--text)); font-family: var(--font-mono); }
+.pgui-kpis span { color: var(--text-muted); font-size: 0.9em; }
+.pgui-scroll { overflow-x: auto; }
+.pgui-table { border-collapse: collapse; min-width: 100%; }
+.pgui-table th, .pgui-table td { text-align: left; padding: var(--space-2, 0.5rem); border-bottom: 1px solid var(--border-soft, var(--border)); white-space: nowrap; }
+.pgui-table th { color: var(--text-muted); font-weight: 600; }
+.pgui-empty { color: var(--text-muted); margin: 0; }
+.pgui-err { color: var(--status-error-fg); margin: 0; }
