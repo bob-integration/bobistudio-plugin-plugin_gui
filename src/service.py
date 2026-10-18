@@ -48,6 +48,8 @@ HOME = "/var/lib/bobi/ui_home" if os.path.isdir("/var/lib/bobi") else RUN + "/ho
 LV2_PATH = os.environ.get("BOBI_LV2_PATH", "/usr/local/lib/lv2")
 DISPLAY_BASE = 20
 SCREEN = "1920x1200x24+32"       # x24+32: a packed 24 bpp buffer gives skewed captures (prototype)
+SCREEN_W, SCREEN_H = (int(v) for v in SCREEN.split("x")[:2])
+SIZE_SOURCES = ("initial", "resize", "x11", "external")
 UI_UID, DISPLAY_UID = 64991, 64992
 READY_TIMEOUT_S = 15.0
 X11VNC_OPTS = ["-defer", "5", "-wait", "5", "-nonap"]   # ~25 ms -> ~14 ms gesture to picture (prototype)
@@ -66,6 +68,26 @@ def log(msg):
 # fresh home it never does, so the dialog came back at every opening. An empty file is enough: LSP reads it, then
 # writes its whole configuration (3.8 kB, `lsp_plugins_version`) and the dialog is not shown again for that version.
 SEED_FILES = (".config/lsp-plugins/lsp-plugins.cfg",)
+
+
+def parse_geom(words):
+    """`geom W H SOURCE FIXED` from bobi_ui_host (already split) -> (w, h, source, fixed) or None. Anything outside
+    what the host can say is refused whole: the size decides the capture area and the browser panel."""
+    if len(words) != 5 or words[0] != "geom" or words[3] not in SIZE_SOURCES or words[4] not in ("0", "1"):
+        return None
+    try:
+        w, h = int(words[1]), int(words[2])
+    except ValueError:
+        return None
+    if not (1 <= w <= 4096 and 1 <= h <= 4096):
+        return None
+    return w, h, words[3], words[4] == "1"
+
+
+def capture_size(w, h, screen=(SCREEN_W, SCREEN_H)):
+    """The area captured and shown for an interface of w x h: all of it, within the virtual screen (an interface
+    larger than the screen is shown up to its edge, and said `clipped`)."""
+    return min(w, screen[0]), min(h, screen[1])
 
 
 def seed_home(home, uid, files=SEED_FILES):
@@ -98,7 +120,11 @@ class Runtime:
         self.ui = None
         self.cap = None
         self.link = None
-        self.size = (0, 0)
+        self.size = (0, 0)              # area captured and shown (capture_size of the interface's own size)
+        self.size_ui = (0, 0)           # the interface's own size, as bobi_ui_host measured it
+        self.size_source = "initial"    # SIZE_SOURCES: where that size comes from
+        self.fixed = False              # the interface declares ui:fixedSize / ui:noUserResize
+        self.geom_seen = False          # the host speaks `geom` (an image older than 0.1.2 only says `size`)
         self.viewer = 0                 # generation of the attached viewer (a new GET replaces the old one)
         self.lock = threading.Lock()
         self.dir = None
@@ -107,6 +133,22 @@ class Runtime:
         self.atoms = None               # AtomLink (src/link.py)
         self.wlock = threading.Lock()   # one writer at a time on the interface's stdin (values and atoms threads)
         self.early = []                 # lines the interface wrote before `ready` (patch:Get at instantiation)
+
+
+def apply_geom(rt, w, h, source, fixed):
+    """A size measured by the host: kept as the interface's own, captured within the screen. -> True if changed."""
+    old = (rt.size, rt.size_ui, rt.size_source, rt.fixed)
+    rt.size_ui, rt.size_source, rt.fixed, rt.geom_seen = (w, h), source, bool(fixed), True
+    rt.size = capture_size(w, h)
+    if rt.cap is not None:
+        rt.cap.set_ui(*rt.size)
+    return old != (rt.size, rt.size_ui, rt.size_source, rt.fixed)
+
+
+def size_state(rt):
+    """What the session publishes about its size (/status, /open, the stream's HELLO and SIZE frames)."""
+    return {"w": rt.size[0], "h": rt.size[1], "ui_w": rt.size_ui[0], "ui_h": rt.size_ui[1], "source": rt.size_source,
+            "fixed": rt.fixed, "clipped": rt.size != rt.size_ui}
 
 
 class Spawner:
@@ -175,10 +217,15 @@ class Launcher:
         rt.ui = self._spawn(rt, [UI_HOST, "run", s.uri, HOME], env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         threading.Thread(target=self._ui_stderr, args=(s, rt.ui), daemon=True).start()
-        ready = self._wait_ready(rt.ui, rt.early)
+        geoms = []
+        ready = self._wait_ready(rt.ui, rt.early, geoms)
         if not ready[0]:
             raise RuntimeError(ready[1])
-        rt.size = ready[1]
+        if geoms:
+            apply_geom(rt, *geoms[-1])
+        else:                                         # an image older than `geom`: the bare size, source unknown
+            rt.size_ui = ready[1]
+            rt.size = capture_size(*ready[1])
         vsock = rt.dir + "/vnc.sock"
         self._spawn(rt, [UI_HOST, "confine", rt.dir, X11VNC, "-display", ":%d" % disp, "-rfbport", "0",
                          "-unixsock", vsock, "-forever", "-shared", "-nopw", "-quiet", "-nocursor", "-nobell",
@@ -206,11 +253,13 @@ class Launcher:
         threading.Thread(target=rt.link.set_loop, name="set-%d" % s.slot, daemon=True).start()
         threading.Thread(target=rt.atoms.loop, name="atoms-%d" % s.slot, daemon=True).start()
         threading.Thread(target=self._ui_stdout, args=(s, rt), daemon=True).start()
-        log("console %s: %s opened by %s (display :%d, %dx%d)" % (s.console, s.uri, s.user, disp, *rt.size))
+        log("console %s: %s opened by %s (display :%d, %dx%d from %s%s)" % (s.console, s.uri, s.user, disp, *rt.size_ui,
+                                                                          rt.size_source, ", fixed" if rt.fixed else ""))
 
-    def _wait_ready(self, p, early=None):
+    def _wait_ready(self, p, early=None, geoms=None):
         """First line of the interface: `ready W H` or `err code text`. Atom lines (`u`, `a`) written before it —
-        an interface asks the plugin for its state as it starts — are kept in `early` (at most 256)."""
+        an interface asks the plugin for its state as it starts — are kept in `early` (at most 256), its `geom`
+        lines in `geoms` (the last one is the size it settled on)."""
         t_end = time.monotonic() + READY_TIMEOUT_S
         buf = b""
         while time.monotonic() < t_end:
@@ -231,6 +280,11 @@ class Launcher:
             if line[:1] == ["ready"] and len(line) == 3:
                 return True, (int(line[1]), int(line[2]))
             if line[:1] == ["size"]:
+                continue
+            if line[:1] == ["geom"]:
+                g = parse_geom(line)
+                if g and geoms is not None:
+                    geoms.append(g)
                 continue
             if line[:1] in (["u"], ["a"]) and early is not None and len(early) < 256:
                 early.append(line[:3])
@@ -278,9 +332,14 @@ class Launcher:
                         rt.link.from_ui(w[1], float(w[2]))
                     except ValueError:
                         pass
-                elif len(w) == 3 and w[0] == "size":
+                elif w[:1] == ["geom"]:
+                    g = parse_geom(w)
+                    if g and apply_geom(rt, *g):
+                        log("console %s: %s resized itself to %dx%d (%s)" % (s.console, s.uri, g[0], g[1], g[2]))
+                elif len(w) == 3 and w[0] == "size" and not rt.geom_seen:      # image older than `geom`
                     try:
-                        rt.size = (int(w[1]), int(w[2]))
+                        rt.size_ui = (int(w[1]), int(w[2]))
+                        rt.size = capture_size(*rt.size_ui)
                         rt.cap.set_ui(*rt.size)
                     except ValueError:
                         pass
@@ -422,7 +481,7 @@ class Service:
             for row, s in zip(st["sessions"], live):
                 rt = s.rt
                 if rt and rt.link:
-                    row.update(size=list(rt.size), frames=rt.frames, bytes=rt.bytes, viewer=bool(rt.viewer),
+                    row.update(size=list(rt.size), size_info=size_state(rt), frames=rt.frames, bytes=rt.bytes, viewer=bool(rt.viewer),
                                sets=rt.link.sets_posted, polls=rt.link.polls, pushed=rt.link.pushed, link_errors=rt.link.errors,
                                last_set_ms=rt.link.last_set_ms,
                                atoms=rt.atoms.status() if rt.atoms else None)
@@ -453,7 +512,7 @@ class Service:
             except Exception as e:                                    # noqa: BLE001
                 log("console %s: %s could not open: %s" % (console, body["uri"], e))
                 return 502, {"error": "start_failed", "reason": str(e)[:120]}
-            return 200, {"sid": s.sid, "w": s.rt.size[0], "h": s.rt.size[1], "replaced": replaced,
+            return 200, {"sid": s.sid, "w": s.rt.size[0], "h": s.rt.size[1], "size": size_state(s.rt), "replaced": replaced,
                          "name": self.catalog.data["plugins"].get(s.uri, {}).get("name") or s.uri}
         sid = str(body.get("sid") or "")
         if path == "/heartbeat":
@@ -484,11 +543,11 @@ class Service:
             me = rt.viewer
         cap = rt.cap
         name = self.catalog.data["plugins"].get(s.uri, {}).get("name") or s.uri
-        write(rfb.frame(rfb.T_HELLO, payload=json.dumps({"w": rt.size[0], "h": rt.size[1], "uri": s.uri,
-                                                          "name": name}).encode()))
+        hello = dict(size_state(rt), uri=s.uri, name=name)
+        write(rfb.frame(rfb.T_HELLO, payload=json.dumps(hello).encode()))
         cap.mark_all()
         cap.want.set()
-        size = rt.size
+        size = size_state(rt)
         lossy, t_last = None, time.monotonic()
         try:
             while True:
@@ -497,9 +556,9 @@ class Service:
                 if s.state == "closed" or cap.stopped:
                     write(rfb.closed_frame(s.closed or {"reason": "ended"}))
                     return
-                if rt.size != size:
-                    size = rt.size
-                    write(rfb.frame(rfb.T_SIZE, w=size[0], h=size[1]))
+                if size_state(rt) != size:
+                    size = size_state(rt)
+                    write(rfb.frame(rfb.T_SIZE, w=size["w"], h=size["h"], payload=json.dumps(size).encode()))
                 rects = cap.take(0.1)
                 now = time.monotonic()
                 if not rects:

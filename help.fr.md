@@ -26,8 +26,15 @@ un conteneur de ce plugin est joignable et sait afficher ce plugin. Droit requis
   d'abord (« Ouvrir quand même » / « Annuler ») quand la précédente est dans votre page ; un message dit qui
   l'a fermée quand c'était celle d'un autre opérateur.
 - **Au doigt** : toucher = clic, glisser un doigt = tourner un bouton ou pousser un curseur ; deux doigts
-  déplacent le panneau et le zooment. À la souris : la molette agit sur le plugin, Ctrl + molette zoome.
-  Boutons − / + / ajuster, et agrandir le panneau.
+  font défiler l'image et la zooment. À la souris : la molette agit sur le plugin, Ctrl + molette zoome.
+- **Taille** : le panneau prend la taille réelle de l'interface (celle qu'elle demande, sinon celle de sa
+  fenêtre) et la suit quand elle change (un onglet plus grand). L'image est montrée 1:1 quand elle tient, réduite
+  proportionnellement sinon (**Ajuster**) ; **1:1** la montre en taille réelle avec défilement ; − / + zooment.
+  Les clics restent justes à toute échelle. Le pied du panneau dit la taille, l'échelle et d'où vient la taille.
+- **Déplacer** : glisser la barre de titre (au doigt : appui long, puis glisser). **Redimensionner** : la
+  poignée en bas à droite (double appui : revenir à la taille de l'interface). La position, et la taille choisie
+  pour chaque plugin, sont gardées par ce navigateur ; le panneau revient dans l'écran si la fenêtre rétrécit.
+  ⤢ agrandit le panneau à toute la fenêtre.
 - **Fermer** arrête tout. Sans fermeture, l'interface s'arrête seule 15 s après que la page a disparu
   (onglet fermé, iPad en veille).
 - Les réglages faits dans l'interface native passent par la console au même titre que ceux de la fiche.

@@ -24,8 +24,15 @@ container of this plugin is reachable and can show that plugin. Right needed: op
 - **One native interface per console.** Opening another one closes the previous one: the fiche asks first
   ("Open anyway" / "Cancel") when the previous one is in your page; a message says who closed it when it was
   another operator's.
-- **By touch**: tap = click, one-finger drag = turn a knob or push a fader; two fingers pan and zoom the
-  panel. With a mouse: the wheel acts on the plugin, Ctrl + wheel zooms. − / + / fit buttons, and enlarge.
+- **By touch**: tap = click, one-finger drag = turn a knob or push a fader; two fingers scroll and zoom the
+  picture. With a mouse: the wheel acts on the plugin, Ctrl + wheel zooms.
+- **Size**: the panel takes the interface's real size (the one it asks for, else the one of its window) and
+  follows it when it changes (a larger tab). The picture is shown 1:1 when it fits, reduced proportionally
+  otherwise (**Fit**); **1:1** shows it at its real size with scrolling; − / + zoom. Clicks stay exact at any
+  scale. The panel's footer gives the size, the scale and where the size comes from.
+- **Move**: drag the title bar (by touch: long press, then drag). **Resize**: the grip at the bottom right
+  (double tap: back to the interface's size). The position, and the size chosen for each plugin, are kept by
+  this browser; the panel comes back on screen when the window shrinks. ⤢ enlarges it to the whole window.
 - **Close** stops everything. Without it, the interface stops by itself 15 s after the page went away (tab
   closed, iPad asleep).
 - Settings made in the native interface go through the console like those of the fiche.

@@ -1,19 +1,26 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Panel of a native plugin interface (viewer.js) — theme tokens only. */
-.bngui-panel { position: fixed; z-index: 900; right: var(--space-3, 0.75rem);
-  bottom: calc(var(--space-3, 0.75rem) + env(safe-area-inset-bottom, 0px)); width: min(96vw, 1120px); height: min(72vh, 640px);
+/* Panel of a native plugin interface (viewer.js) — theme tokens only. Position and size are set by viewer.js
+   (left / top / width / height, kept inside the window): moved by the title bar, resized by the grip. */
+.bngui-panel { position: fixed; z-index: 900; left: var(--space-3, 0.75rem); top: var(--space-3, 0.75rem); width: min(96vw, 1120px); height: min(72vh, 640px);
   display: flex; flex-direction: column; background: var(--bg-elev); color: var(--text); border: 1px solid var(--border-strong, var(--border));
-  border-radius: var(--radius, 8px); box-shadow: var(--shadow, 0 8px 32px rgba(0, 0, 0, 0.4)); resize: both; overflow: hidden;
-  min-width: 280px; min-height: 180px; }
-.bngui-panel.bngui-max { inset: var(--space-2, 0.5rem); width: auto; height: auto; resize: none; }
-.bngui-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2, 0.5rem);
-  padding: var(--space-2, 0.5rem) var(--space-3, 0.75rem); border-bottom: 1px solid var(--border-soft, var(--border)); }
-.bngui-title { flex: 1 1 10rem; min-width: 0; font-weight: 600; color: var(--text-strong, var(--text)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bngui-tools { display: flex; flex-wrap: wrap; gap: var(--space-2, 0.5rem); }
+  border-radius: var(--radius, 8px); box-shadow: var(--shadow, 0 8px 32px rgba(0, 0, 0, 0.4)); overflow: hidden; box-sizing: border-box; }
+.bngui-panel.bngui-max { border-radius: var(--radius-small, 4px); }
+.bngui-panel.bngui-moving { border-color: var(--accent); }
+.bngui-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2, 0.5rem); min-height: 44px;
+  padding: var(--space-2, 0.5rem) var(--space-3, 0.75rem); border-bottom: 1px solid var(--border-soft, var(--border));
+  cursor: move; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.bngui-moving .bngui-head { background: var(--bg-input, var(--bg)); }
+.bngui-max .bngui-head { cursor: default; }
+.bngui-title { flex: 1 1 8rem; min-width: 0; font-weight: 600; color: var(--text-strong, var(--text)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bngui-foot { display: flex; align-items: center; min-height: 24px; padding: 0 48px 0 var(--space-3, 0.75rem);
+  border-top: 1px solid var(--border-soft, var(--border)); }
+.bngui-size { font-size: 0.85em; color: var(--text-muted); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bngui-tools { display: flex; flex-wrap: wrap; gap: var(--space-2, 0.5rem); cursor: default; }
 .bngui-btn { min-height: 44px; min-width: 44px; padding: 0 var(--space-3, 0.75rem); font: inherit; color: var(--text); cursor: pointer;
   background: var(--bg-input, var(--bg)); border: 1px solid var(--border); border-radius: var(--radius-small, 4px); }
 .bngui-btn:hover, .bngui-btn:focus-visible { border-color: var(--accent); color: var(--accent); }
-.bngui-body { position: relative; flex: 1 1 auto; overflow: auto; background: var(--bg); -webkit-overflow-scrolling: touch; }
+.bngui-btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.bngui-body { position: relative; flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--bg); -webkit-overflow-scrolling: touch; }
 .bngui-stage { display: inline-block; padding: var(--space-2, 0.5rem); }
 .bngui-canvas { display: block; touch-action: none; image-rendering: auto; outline: none; cursor: default;
   border: 1px solid var(--border-soft, var(--border)); }
@@ -21,4 +28,9 @@
 .bngui-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: var(--space-4, 1rem);
   text-align: center; color: var(--text-muted); background: var(--bg); }
 .bngui-ended .bngui-msg { color: var(--status-warning-fg); }
-@media (max-width: 600px) { .bngui-panel { right: var(--space-2, 0.5rem); left: var(--space-2, 0.5rem); width: auto; height: 70vh; resize: none; } }
+/* the grip: 44 px target in the corner, a small visible mark */
+.bngui-grip { position: absolute; right: 0; bottom: 0; width: 44px; height: 44px; cursor: nwse-resize; touch-action: none; z-index: 1;
+  background: linear-gradient(135deg, transparent 0 62%, var(--border-strong, var(--border)) 62% 68%, transparent 68% 76%,
+    var(--border-strong, var(--border)) 76% 82%, transparent 82%); }
+.bngui-grip:hover { background: linear-gradient(135deg, transparent 0 62%, var(--accent) 62% 68%, transparent 68% 76%, var(--accent) 76% 82%, transparent 82%); }
+.bngui-max .bngui-grip { display: none; }

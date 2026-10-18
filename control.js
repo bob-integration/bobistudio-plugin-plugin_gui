@@ -15,12 +15,19 @@ window.MXLPlugins.plugin_gui = (function () {
 
   async function get(p) { const r = await fetch(api(p), { cache: "no-store" }); if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); }
 
+  // the interface's own size and where it comes from (0.1.3: service.size_state)
+  function sizeCell(z) {
+    if (!z) return "—";
+    return esc(z.ui_w + " × " + z.ui_h) + " · " + esc(T("source." + z.source, z.source)) + (z.fixed ? " · " + esc(T("fixed", "taille fixe")) : "") +
+      (z.clipped ? " · " + esc(fmt(T("clipped_to", "rognée à {w} × {h}"), { w: z.w, h: z.h })) : "");
+  }
   function render(st) {
     if (!EL) return;
     const names = (cat && cat.plugins) || {};
     const rows = (st.sessions || []).map((s) => "<tr><td>" + esc(s.console) + "</td><td>" + esc((names[s.uri] || {}).name || s.uri) +
       "</td><td>" + esc(s.user) + "</td><td>" + esc(T("state." + s.state, s.state)) + "</td><td>" + Math.round(s.age_s) + " s</td><td>" +
-      (s.viewer ? esc(T("viewer_on", "affichée")) : esc(T("viewer_off", "sans panneau"))) + "</td><td>" + (s.last_set_ms != null ? s.last_set_ms + " ms" : "—") + "</td></tr>").join("");
+      (s.viewer ? esc(T("viewer_on", "affichée")) : esc(T("viewer_off", "sans panneau"))) + "</td><td>" + sizeCell(s.size_info) + "</td><td>" +
+      (s.last_set_ms != null ? s.last_set_ms + " ms" : "—") + "</td></tr>").join("");
     const unusable = cat ? Object.keys(cat.unusable || {}).length : 0;
     EL.innerHTML = '<div class="pgui-root">' +
       '<p class="pgui-lead">' + esc(T("lead", "Les interfaces natives s'ouvrent depuis la fiche d'un plugin, dans la page de la console. Une seule à la fois par console ; elles s'arrêtent seules quand leur page disparaît.")) + "</p>" +
@@ -30,7 +37,7 @@ window.MXLPlugins.plugin_gui = (function () {
       (st.catalog_error ? '<p class="pgui-err">' + esc(fmt(T("catalog_error", "Liste des plugins illisible : {e}"), { e: st.catalog_error })) + "</p>" : "") +
       (rows ? '<div class="pgui-scroll"><table class="pgui-table"><thead><tr><th>' + esc(T("col.console", "Console")) + "</th><th>" + esc(T("col.plugin", "Plugin")) +
         "</th><th>" + esc(T("col.user", "Ouverte par")) + "</th><th>" + esc(T("col.state", "État")) + "</th><th>" + esc(T("col.age", "Depuis")) +
-        "</th><th>" + esc(T("col.viewer", "Panneau")) + "</th><th>" + esc(T("col.set", "Dernier réglage → console")) + "</th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+        "</th><th>" + esc(T("col.viewer", "Panneau")) + "</th><th>" + esc(T("col.size", "Taille")) + "</th><th>" + esc(T("col.set", "Dernier réglage → console")) + "</th></tr></thead><tbody>" + rows + "</tbody></table></div>"
         : '<p class="pgui-empty">' + esc(T("none_open", "Aucune interface ouverte : rien ne tourne.")) + "</p>") + "</div>";
   }
   async function poll() {

@@ -1,8 +1,13 @@
 {
-  "version": "0.1.1",
+  "version": "0.1.2",
   "date": "2026-10-18",
-  "image_tag": "bobi-gui:0.1.1",
+  "image_tag": "bobi-gui:0.1.2",
   "changes": {
+    "Taille de l'interface (0.1.2)": [
+      "bobi_ui_host publie la taille réelle de l'interface et sa source avant `ready` et à chaque changement : ligne `geom W H resize|x11|external|initial 0|1` (resize = taille demandée par ui:resize ; x11 = coin le plus lointain des fenêtres visibles de l'interface sous la nôtre ; external = fenêtre de premier niveau d'une interface kx:Widget ; 1 = ui:fixedSize ou ui:noUserResize déclarés). `size W H` reste écrit pour un service plus ancien.",
+      "Les redimensionnements faits par l'interface elle-même sont suivis : SubstructureNotify sur notre fenêtre et relecture toutes les 0,5 s (0,25 s pour une interface externe) ; notre fenêtre prend la taille mesurée, donc la zone capturée aussi. À l'ouverture, jusqu'à 300 ms d'attente que la boîte à outils ait posé sa fenêtre.",
+      "Aucune couche de confinement touchée (Landlock, seccomp, uid) : sonde du bac à sable identique au banc."
+    ],
     "Atomes LV2 (0.1.1)": [
       "bobi_ui_host transporte les messages LV2 « atom » dans les deux sens (atom_wire.h, même représentation et même parcours que plugins/audio_console/src/atom_wire.py) : ce que le plugin écrit sur ses ports atome de sortie est montré à l'interface (port_event, atom:eventTransfer) ; ce que l'interface écrit sur le port atome d'entrée (patch:Get au démarrage, patch:Set, remise à zéro de l'EBU R128) part vers la console. Les URID sont traduits par des tables de SESSION (une par sens, URI envoyée une fois), chaque atome parcouru défensivement (tailles, profondeur, identifiants inconnus : refusé entier). Débit montant plafonné à 256 Kio/s."
     ],

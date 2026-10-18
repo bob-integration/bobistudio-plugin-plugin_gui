@@ -12,9 +12,11 @@ the bandwidth is decided, so it is done here, where the pixels are.
 Wire format of the view stream (big endian), one frame = 14-byte header + payload:
     type u8, flags u8, x u16, y u16, w u16, h u16, len u32
     0 KEEPALIVE   nothing changed for 1 s (the orchestrator relay times out after 3 s of silence)
-    1 HELLO       payload JSON {w, h, uri, name}: size of the interface, (re)draw everything
+    1 HELLO       payload JSON {w, h, ui_w, ui_h, source, fixed, clipped, uri, name}: size of the shown area (w x h;
+                  ui_w x ui_h = the interface's own, larger only when clipped by the screen), where it comes from
+                  (service.SIZE_SOURCES), (re)draw everything
     2 PNG / 3 JPEG  an image of rectangle (x, y, w, h)
-    4 SIZE        the interface resized itself: w x h
+    4 SIZE        the interface resized itself: w x h, payload the same size JSON as HELLO (0.1.3; empty before)
     9 CLOSED      payload JSON {reason, by?, uri?, element?}: the session ended, the stream stops
 Input (POST body): a sequence of 6-byte events: 1 = pointer (mask u8, x u16, y u16), 2 = key (down u8, keysym u32
 as 2 x u16 — big endian u32 split for alignment-free parsing).

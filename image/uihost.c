@@ -19,8 +19,13 @@
  *           a <symbol> <base64>    an atom of the plugin's atom output port <symbol>, session ids: shown to the interface
  *           r                      new session: both atom tables forgotten
  *           q                      close the interface cleanly (LSP writes its configuration then)
- *   stdout  ready <w> <h>          interface shown, widget size
- *           size <w> <h>           the interface resized itself
+ *   stdout  geom <w> <h> <src> <fixed>   size of the interface and where it comes from, before `ready` and before
+ *                                  every `size`: src = resize (the interface asked for exactly this size through
+ *                                  ui:resize) | x11 (geometry of its window: it resized itself, or never asked)
+ *                                  | external (geometry of its own top-level window, kx:Widget) | initial (nothing
+ *                                  measured yet); fixed = 1 when it declares ui:fixedSize or ui:noUserResize
+ *           ready <w> <h>          interface shown, widget size
+ *           size <w> <h>           the interface resized itself (kept for a service older than `geom`)
  *           w <symbol> <float>     the operator moved a control
  *           u <id> <uri>           session id (= our URID) of the interface -> plugin table, before its first use
  *           a <symbol> <base64>    an atom the interface wrote to the plugin's atom input port <symbol>
@@ -156,6 +161,36 @@ static int confine(const char *rwlist, char **argv) {
     return 127;
 }
 
+/* ------------------------------------------------------------------ size of the interface
+ * Pure (no X, no lilv): tests/verif_native_gui_taille.py compiles this part with -DPROBE_ONLY and checks it. */
+enum { SZ_INITIAL = 0, SZ_RESIZE = 1, SZ_X11 = 2, SZ_EXTERNAL = 3 };
+static const char *const SZ_NAMES[] = { "initial", "resize", "x11", "external" };
+#define SZ_MAX 4096                       /* = the bound ui_resize() already applied */
+#define SZ_MIN_CHILD 8                    /* smaller: a toolkit's helper window (focus proxy…), not the face */
+typedef struct { int x, y, w, h, viewable; } SzRect;
+
+/* Size of what an embedded interface shows inside our window: the far corner of its VIEWABLE children (a toolkit
+ * may place its window at an offset; an unmapped, input-only or tiny helper window is not part of the face).
+ * 0 when nothing is viewable yet. */
+static inline int sz_extent(const SzRect *r, int n, int *w, int *h) {
+    int fw = 0, fh = 0;
+    for (int i = 0; i < n; i++) {
+        if (!r[i].viewable || r[i].w < SZ_MIN_CHILD || r[i].h < SZ_MIN_CHILD) continue;
+        int x1 = (r[i].x > 0 ? r[i].x : 0) + r[i].w, y1 = (r[i].y > 0 ? r[i].y : 0) + r[i].h;
+        if (x1 > fw) fw = x1;
+        if (y1 > fh) fh = y1;
+    }
+    if (fw <= 0 || fh <= 0) return 0;
+    *w = fw > SZ_MAX ? SZ_MAX : fw;
+    *h = fh > SZ_MAX ? SZ_MAX : fh;
+    return 1;
+}
+
+/* Where a measured geometry comes from: the interface asked for exactly this size (ui:resize), or not. */
+static inline int sz_source(int w, int h, int req_w, int req_h) {
+    return (req_w > 0 && w == req_w && h == req_h) ? SZ_RESIZE : SZ_X11;
+}
+
 #ifndef PROBE_ONLY
 /* ------------------------------------------------------------------ URID map (in process: no atom crosses) */
 #define MAXURI 4096
@@ -204,6 +239,21 @@ static const char *missing_feature(LilvWorld *w, const LilvUI *ui) {
     lilv_nodes_free(f);
     lilv_node_free(req);
     return miss[0] ? miss : NULL;
+}
+
+/* 1 when the interface says its size is its own (ui:fixedSize or ui:noUserResize, optional or required feature) */
+static int ui_fixed(LilvWorld *w, const LilvUI *ui) {
+    const char *preds[] = { LV2_CORE__optionalFeature, LV2_CORE__requiredFeature };
+    const char *feats[] = { LV2_UI__fixedSize, LV2_UI__noUserResize };
+    int fixed = 0;
+    for (int i = 0; i < 2 && !fixed; i++)
+        for (int k = 0; k < 2 && !fixed; k++) {
+            LilvNode *p = lilv_new_uri(w, preds[i]), *o = lilv_new_uri(w, feats[k]);
+            fixed = lilv_world_ask(w, lilv_ui_get_uri(ui), p, o);
+            lilv_node_free(p);
+            lilv_node_free(o);
+        }
+    return fixed;
 }
 
 /* The interface of a plugin we can show — an X11UI (embedded in our window) first, else an external one
@@ -371,14 +421,52 @@ static uint32_t ui_index(SuilController c, const char *sym) {
     const Port *p = port_by_sym(sym);
     return p ? p->index : LV2UI_INVALID_PORT_INDEX;
 }
+/* ---- size. g_cw x g_ch = what was last published; g_req = the last size the interface asked for (ui:resize). */
+static int g_cw, g_ch, g_csrc = -1, g_req_w, g_req_h, g_fixed, g_ready, g_geom_dirty;
+
+static void geom_publish(int w, int h, int src) {
+    if (w == g_cw && h == g_ch && src == g_csrc) return;
+    g_cw = w; g_ch = h; g_csrc = src;
+    printf("geom %d %d %s %d\n", w, h, SZ_NAMES[src], g_fixed);
+    if (g_ready) printf("size %d %d\n", w, h);
+    fflush(stdout);
+}
+
 static int ui_resize(LV2UI_Feature_Handle h, int w, int ht) {
     (void)h;
-    if (w < 1 || ht < 1 || w > 4096 || ht > 4096) return 1;
+    if (w < 1 || ht < 1 || w > SZ_MAX || ht > SZ_MAX) return 1;
+    g_req_w = w; g_req_h = ht;
     XResizeWindow(g_dpy, g_win, (unsigned)w, (unsigned)ht);
     XFlush(g_dpy);
-    printf("size %d %d\n", w, ht);
-    fflush(stdout);
+    geom_publish(w, ht, SZ_RESIZE);
+    g_geom_dirty = 1;                  /* what its window really becomes is measured next (geom_embedded) */
     return 0;
+}
+
+/* Embedded interface: measure its windows (children of ours), make ours follow them — the capture is the area
+ * (0, 0, size) of the screen — and publish when the size changed. Returns 1 once something is viewable. */
+static int geom_embedded(void) {
+    Window r, parent, *kids = NULL;
+    unsigned n = 0;
+    g_geom_dirty = 0;
+    if (!XQueryTree(g_dpy, g_win, &r, &parent, &kids, &n)) return 0;
+    SzRect *rc = n ? calloc(n, sizeof *rc) : NULL;
+    int m = 0, w = 0, h = 0, found;
+    for (unsigned i = 0; rc && i < n; i++) {
+        XWindowAttributes wa;
+        if (!XGetWindowAttributes(g_dpy, kids[i], &wa)) continue;   /* destroyed in between */
+        rc[m++] = (SzRect){ wa.x, wa.y, wa.width, wa.height, wa.map_state == IsViewable && wa.class == InputOutput };
+    }
+    if (kids) XFree(kids);
+    found = sz_extent(rc, m, &w, &h);
+    free(rc);
+    if (!found) return 0;
+    if (w != g_cw || h != g_ch) {
+        XResizeWindow(g_dpy, g_win, (unsigned)w, (unsigned)h);
+        XFlush(g_dpy);
+    }
+    geom_publish(w, h, sz_source(w, h, g_req_w, g_req_h));
+    return 1;
 }
 
 static int g_ext_closed;
@@ -417,6 +505,7 @@ static int run(const char *uri, const char *home) {
     int external = 0;
     const LilvUI *ui = pick_ui(w, p, &ui_type, &reason, &external);
     if (!ui) { printf("err %s %s\n", reason, uri); return 4; }
+    g_fixed = ui_fixed(w, ui);
     /* control and atom ports by symbol: the only names that cross to the console (indexes stay here) */
     LilvNode *c_ctl = lilv_new_uri(w, LV2_CORE__ControlPort), *c_atom = lilv_new_uri(w, LV2_ATOM__AtomPort),
              *c_in = lilv_new_uri(w, LV2_CORE__InputPort);
@@ -441,6 +530,7 @@ static int run(const char *uri, const char *home) {
     if (!external) {
         g_win = XCreateSimpleWindow(g_dpy, DefaultRootWindow(g_dpy), 0, 0, 320, 200, 0, 0, 0x1e1e1e);
         XStoreName(g_dpy, g_win, uri);
+        XSelectInput(g_dpy, g_win, SubstructureNotifyMask);     /* its windows: created, mapped, resized, gone */
         XMapWindow(g_dpy, g_win);
         XFlush(g_dpy);
     }
@@ -470,27 +560,34 @@ static int run(const char *uri, const char *home) {
     SuilInstance *si = suil_instance_new(host, (SuilController)&controller_tag, external ? KX_WIDGET : LV2_UI__X11UI, uri,
                                          lilv_node_as_uri(lilv_ui_get_uri(ui)), lilv_node_as_uri(ui_type), bpath, spath, feats);
     if (!si) { printf("err instantiate %s\n", uri); return 6; }
-    XWindowAttributes wa;
     int ww = 320, wh = 200;
     LV2_External_UI_Widget *xw = NULL;
+    const LV2UI_Idle_Interface *idle = suil_instance_extension_data(si, LV2_UI__idleInterface);
+    LV2UI_Handle uh = suil_instance_get_handle(si);
     if (external) {
         xw = (LV2_External_UI_Widget *)suil_instance_get_widget(si);
         if (!xw || !xw->show || !xw->run) { printf("err instantiate external widget missing\n"); return 6; }
         xw->show(xw);
         for (int k = 0; k < 50 && !ext_place(&ww, &wh); k++) { xw->run(xw); usleep(20000); }
+        geom_publish(ww, wh, SZ_EXTERNAL);
     } else {
-        Window child = (Window)(uintptr_t)suil_instance_get_widget(si);
-        if (child && XGetWindowAttributes(g_dpy, child, &wa) && wa.width > 1 && wa.height > 1) {
-            ww = wa.width; wh = wa.height;
-            XResizeWindow(g_dpy, g_win, (unsigned)ww, (unsigned)wh);
+        /* the size the toolkit settles on: its window may be mapped or resized a few event rounds after
+         * instantiation (pugl, DPF). Up to 300 ms, then what it asked for (ui:resize) or our default. */
+        int seen = 0;
+        for (int k = 0; k < 30 && !(seen = geom_embedded()); k++) {
+            while (XPending(g_dpy)) { XEvent e; XNextEvent(g_dpy, &e); }
+            if (idle) idle->idle(uh);
+            usleep(10000);
         }
+        if (!seen) geom_publish(g_req_w > 0 ? g_req_w : ww, g_req_w > 0 ? g_req_h : wh, g_req_w > 0 ? SZ_RESIZE : SZ_INITIAL);
+        ww = g_cw; wh = g_ch;
     }
     XFlush(g_dpy);
-    fprintf(stderr, "bobi_ui_host: %s shown in %.1f ms (%d control ports)\n", uri, (now_s() - t0) * 1e3, g_nports);
+    fprintf(stderr, "bobi_ui_host: %s shown in %.1f ms (%d control ports), %dx%d from %s%s\n", uri, (now_s() - t0) * 1e3,
+            g_nports, ww, wh, SZ_NAMES[g_csrc < 0 ? 0 : g_csrc], g_fixed ? ", fixed size" : "");
     printf("ready %d %d\n", ww, wh);
     fflush(stdout);
-    const LV2UI_Idle_Interface *idle = suil_instance_extension_data(si, LV2_UI__idleInterface);
-    LV2UI_Handle uh = suil_instance_get_handle(si);
+    g_ready = 1;
     /* stdin lines: an atom line is up to 4/3 of ATOM_IN_MAX; a longer line is dropped whole (skip to its end) */
     size_t lcap = ATOM_IN_MAX / 3 * 4 + 1024;
     char *line = malloc(lcap + 1);
@@ -530,13 +627,21 @@ static int run(const char *uri, const char *home) {
         if (xw) {
             xw->run(xw);
             if (g_ext_closed) break;
-            if (now_s() - t_geom > 0.5) {             /* an external window resizes itself: follow it */
+            if (now_s() - t_geom > 0.25) {            /* an external window resizes itself: follow it */
                 int nw = ww, nh = wh;
                 t_geom = now_s();
-                if (ext_place(&nw, &nh) && (nw != ww || nh != wh)) { ww = nw; wh = nh; printf("size %d %d\n", ww, wh); fflush(stdout); }
+                if (ext_place(&nw, &nh) && (nw != ww || nh != wh)) { ww = nw; wh = nh; geom_publish(ww, wh, SZ_EXTERNAL); }
             }
         }
-        while (XPending(g_dpy)) { XEvent e; XNextEvent(g_dpy, &e); }
+        while (XPending(g_dpy)) {
+            XEvent e;
+            XNextEvent(g_dpy, &e);
+            if (!xw && (e.type == ConfigureNotify || e.type == MapNotify || e.type == UnmapNotify || e.type == CreateNotify
+                        || e.type == DestroyNotify || e.type == ReparentNotify))
+                g_geom_dirty = 1;                     /* one of its windows changed (a tab of another size…) */
+        }
+        /* embedded: measured at every change of its windows, and every 0.5 s in case a change escaped us */
+        if (!xw && (g_geom_dirty || now_s() - t_geom > 0.5)) { t_geom = now_s(); geom_embedded(); }
         if (now_s() - t_atom_log > 60) {
             if (g_up_dropped || g_up_bad || g_down_bad)
                 fprintf(stderr, "bobi_ui_host: atoms in the last minute: %lu shown, %lu refused; %lu sent, %lu over the "
