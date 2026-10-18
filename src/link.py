@@ -46,6 +46,7 @@ class Link:
         self.http = http or _http
         self.clock, self.poll_s = clock, poll_s
         self.inputs = set()            # symbols the interface may write (input control ports)
+        self.params = []               # the console's description of the ports / parameters (describe)
         self.sent = {}                 # symbol -> last value given to the interface
         self.written = {}              # symbol -> (value, time) last written by the interface
         self.pending = {}              # symbol -> value waiting to be posted
@@ -64,8 +65,29 @@ class Link:
             raise LookupError("console_unreachable")
         if r.get("uri") != self.uri:
             raise LookupError("plugin_changed")
-        self.inputs = {p["symbol"] for p in r.get("params") or [] if not p.get("output")}
+        self.params = [p for p in r.get("params") or [] if isinstance(p, dict)]
+        self.inputs = {p.get("symbol") for p in self.params if not p.get("output")}
         return r.get("values") or {}
+
+    def baseline(self, values):
+        """VST3 / CLAP: the interface already holds these values (preamble + the console's state): they are not
+        pushed; only a value that changes from now on is."""
+        for sym, v in (values or {}).items():
+            if isinstance(v, (int, float)) and v == v:
+                self.sent[sym] = float(v)
+
+    def fetch_state(self):
+        """The console's opaque state of this element (POST /plugins/save_state), base64, or "" (refused, absent, too
+        slow: the interface then starts from the values alone)."""
+        try:
+            st, r = self.http("POST", self.base + "/plugins/save_state", {"id": self.eid}, timeout=5.0)
+        except Exception as e:                                        # noqa: BLE001
+            st, r = 0, {"error": str(e)[:200]}
+        if st == 200 and isinstance(r, dict) and isinstance(r.get("state"), str):
+            return r["state"]
+        self.log("console state unavailable (%s %s): the interface starts from the values" % (st, (r or {}).get("error")
+                                                                                              if isinstance(r, dict) else ""))
+        return ""
 
     def apply_values(self, values, now=None):
         """Console values -> interface, minus what the interface is itself moving (HOLD_S)."""

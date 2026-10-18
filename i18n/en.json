@@ -57,5 +57,5 @@
   "type.plugin_gui.cfg.max_sessions.label": "Interfaces open at once",
   "type.plugin_gui.cfg.poll_hz.help": "How many times per second the port values are read back from the console (meters, settings made elsewhere). Higher: smoother needles, a little more work for the console.",
   "type.plugin_gui.cfg.poll_hz.label": "Value refresh (per second)",
-  "type.plugin_gui.label": "Native LV2 interfaces"
+  "type.plugin_gui.label": "Native plugin interfaces"
 }

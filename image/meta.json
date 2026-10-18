@@ -1,8 +1,14 @@
 {
-  "version": "0.1.2",
+  "version": "0.1.3",
   "date": "2026-10-18",
-  "image_tag": "bobi-gui:0.1.2",
+  "image_tag": "bobi-gui:0.1.3",
   "changes": {
+    "Éditeurs VST3 et CLAP (0.1.3)": [
+      "bobi_ui_host montre l'éditeur d'un VST3 (IPlugView, X11EmbedWindowID, IPlugFrame::resizeView, Linux::IRunLoop) et la GUI d'un CLAP (clap.gui x11 embarquée, request_resize, timer-support, posix-fd-support) : `run vst3:<paquet>#<classe>` / `run clap:<fichier>#<id>`, URI identiques à celles de la console ; `list-file <racine> <fichier>` liste les plugins d'UN fichier dans le bac à sable. API écrites à la main (vst3_gui.h, clap_gui.h, comme l'hôte de la console : aucun paquet ni en-tête de SDK ajouté).",
+      "Une instance PROPRE du plugin, jamais branchée sur l'audio : elle part de l'ÉTAT de l'instance de la console (préambule `d` / `s` sur stdin, avant la création), est activée et nourrie de silence (blocs de 32 échantillons, 50 par seconde) — Surge XT applique un changement de type dans process(), DPF ne rend les gestes de sa GUI CLAP que dans process(). Relais commun (native_fmt.h) : geste -> valeur CONSOLE (`w`), valeur de la console -> contrôleur ET processeur (`v`), jamais une valeur que les deux côtés tiennent déjà, écho tardif de JUCE ignoré, paramètre à pas d'abord, ce que le plugin change lui-même relayé (performEdit, restartComponent, rescan), paramètre dont les bornes diffèrent de la console relayé dans aucun sens.",
+      "Ce que le plugin imprime sur stdout part sur stderr (le protocole garde son propre descripteur).",
+      "Confinement inchangé : même apply_ui_sandbox que l'interface LV2 (uid dédié, no_new_privs, Landlock, seccomp, rlimits) ; sonde du bac à sable identique (seules « read /usr/lib », « write home », « socket unix » réussissent)."
+    ],
     "Taille de l'interface (0.1.2)": [
       "bobi_ui_host publie la taille réelle de l'interface et sa source avant `ready` et à chaque changement : ligne `geom W H resize|x11|external|initial 0|1` (resize = taille demandée par ui:resize ; x11 = coin le plus lointain des fenêtres visibles de l'interface sous la nôtre ; external = fenêtre de premier niveau d'une interface kx:Widget ; 1 = ui:fixedSize ou ui:noUserResize déclarés). `size W H` reste écrit pour un service plus ancien.",
       "Les redimensionnements faits par l'interface elle-même sont suivis : SubstructureNotify sur notre fenêtre et relecture toutes les 0,5 s (0,25 s pour une interface externe) ; notre fenêtre prend la taille mesurée, donc la zone capturée aussi. À l'ouverture, jusqu'à 300 ms d'attente que la boîte à outils ait posé sa fenêtre.",

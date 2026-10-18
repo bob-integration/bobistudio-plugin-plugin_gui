@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 BOBI SAS, France
-"""plugin_gui service: native LV2 interfaces, on demand, for every console that reaches this container.
+"""plugin_gui service: native interfaces of the console's plugins (LV2, VST3, CLAP), on demand, for every console
+that reaches this container.
 
     :8082 (control, joined by the orchestrator only — never a VNC port on the network)
       GET  /status            sessions, catalog size, limits                      (manifest: read_endpoints)
-      GET  /catalog           plugins whose interface can be shown {uri: {name, external}}   (read_endpoints)
+      GET  /catalog           plugins whose interface can be shown {uri: {name, external, format}} (read_endpoints)
       POST /open              {console, console_ip, element, path, uri, user, tag} -> {sid, w, h, replaced}
       POST /heartbeat         {sid, console} -> {ok} | 410 {closed}
       POST /close             {sid, console}
@@ -20,6 +21,12 @@
 Per session, started at /open and stopped at close / heartbeat loss / replacement (nothing runs otherwise):
     Xvfb :N (confined)  ->  bobi_ui_host run <uri> (confined, the interface)  ->  x11vnc on a unix socket
     (confined)  ->  Capture (src/rfb.py)  ->  /view.   And Link (src/link.py): ports <-> console.
+
+VST3 and CLAP (2026-10-18, image/native_fmt.h): the editor needs an instance of the plugin, so bobi_ui_host makes its
+OWN, never processing, and the service gives it — before it is created — the console's parameters (bounds, flags,
+values) and the console's opaque STATE of the instance (POST /plugins/save_state), the PREAMBLE (`d` lines, then `s`).
+Values then cross exactly like LV2 ports (Link: /plugins/params?values=1, /set), symbols `p<id>`, console domain; the
+host never sets a value its instance already holds and posts only what moved. No atoms for these formats.
 """
 import json
 import os
@@ -46,6 +53,11 @@ RUN = "/run/plugin_gui"
 # a recreation; the container's /run otherwise.
 HOME = "/var/lib/bobi/ui_home" if os.path.isdir("/var/lib/bobi") else RUN + "/home"
 LV2_PATH = os.environ.get("BOBI_LV2_PATH", "/usr/local/lib/lv2")
+# the library's other formats, next to it (app/lv2_plugins.py CONTAINER_DIRS): one folder each, read-only
+CLAP_PATH = os.environ.get("BOBI_CLAP_PATH", "/usr/local/lib/clap")
+VST3_PATH = os.environ.get("BOBI_VST3_PATH", "/usr/local/lib/vst3")
+NATIVE_SCHEMES = ("vst3:", "clap:")           # an instance in bobi_ui_host (native_fmt.h); anything else: LV2
+STATE_B64_MAX = ((1 << 20) + 2) // 3 * 4      # the console's PLUG_STATE_MAX, in base64
 DISPLAY_BASE = 20
 SCREEN = "1920x1200x24+32"       # x24+32: a packed 24 bpp buffer gives skewed captures (prototype)
 SCREEN_W, SCREEN_H = (int(v) for v in SCREEN.split("x")[:2])
@@ -68,6 +80,33 @@ def log(msg):
 # fresh home it never does, so the dialog came back at every opening. An empty file is enough: LSP reads it, then
 # writes its whole configuration (3.8 kB, `lsp_plugins_version`) and the dialog is not shown again for that version.
 SEED_FILES = (".config/lsp-plugins/lsp-plugins.cfg",)
+
+
+def is_native(uri):
+    """VST3 / CLAP: the editor needs the plugin's own instance (preamble, no atoms)."""
+    return isinstance(uri, str) and uri.startswith(NATIVE_SCHEMES)
+
+
+def preamble(params, values, state_b64):
+    """Lines that open a VST3 / CLAP run (native_fmt.h): `d <symbol> <min> <max> <flags> <value>` per parameter the
+    console publishes, then `s <base64>` (the console's state) or `s -`. Anything unexpected is left out: a symbol that
+    is not one, a bound or a value that is not a finite number."""
+    out = []
+    for p in params or []:
+        sym = p.get("symbol") if isinstance(p, dict) else None
+        if not isinstance(sym, str) or not lk.SYM_RE.match(sym):
+            continue
+        try:
+            mn, mx, fl = float(p.get("min")), float(p.get("max")), int(p.get("flags") or 0)
+            v = float(values.get(sym, p.get("default", mn)))
+        except (TypeError, ValueError):
+            continue
+        if all(x == x and abs(x) != float("inf") for x in (mn, mx, v)):
+            out.append("d %s %.9g %.9g %d %.9g" % (sym, mn, mx, fl & 31, v))
+    ok = isinstance(state_b64, str) and 0 < len(state_b64) <= STATE_B64_MAX and len(state_b64) % 4 == 0 \
+        and lk.B64_RE.match(state_b64)
+    out.append("s %s" % (state_b64 if ok else "-"))
+    return out
 
 
 def parse_geom(words):
@@ -212,11 +251,19 @@ class Launcher:
             if time.monotonic() > t_end or rt.procs[-1].poll() is not None:
                 raise RuntimeError("display_failed")
             time.sleep(0.02)
-        env = {"LV2_PATH": LV2_PATH, "DISPLAY": ":%d" % disp, "HOME": HOME, "TMPDIR": HOME,
-               "LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe", "LP_NUM_THREADS": "1"}
+        env = {"LV2_PATH": LV2_PATH, "CLAP_PATH": CLAP_PATH, "VST3_PATH": VST3_PATH, "DISPLAY": ":%d" % disp,
+               "HOME": HOME, "TMPDIR": HOME, "LIBGL_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe", "LP_NUM_THREADS": "1"}
+        if os.environ.get("BOBI_UI_DEBUG") == "1":   # every relay decision of the host in the log (bench)
+            env["BOBI_UI_DEBUG"] = "1"
+        rt.link = lk.Link(s.console_ip, s.element_id, s.element_path, s.uri, push=lambda k, v: self._push(rt, k, v),
+                          ended=lambda reason: self.mgr.end(s, reason), log=lambda m: log("%s: %s" % (s.console, m)),
+                          poll_s=1.0 / max(5, min(60, float(self.cfg.get("poll_hz", 25)))), gui=s.tag)
+        values, lines = self._console_view(s, rt)
         rt.ui = self._spawn(rt, [UI_HOST, "run", s.uri, HOME], env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         threading.Thread(target=self._ui_stderr, args=(s, rt.ui), daemon=True).start()
+        for line in lines:
+            self._line(rt, line)
         geoms = []
         ready = self._wait_ready(rt.ui, rt.early, geoms)
         if not ready[0]:
@@ -235,26 +282,44 @@ class Launcher:
         rt.cap.connect(timeout=5.0)
         rt.cap.set_ui(*rt.size)
         threading.Thread(target=rt.cap.run, name="cap-%d" % s.slot, daemon=True).start()
-        rt.link = lk.Link(s.console_ip, s.element_id, s.element_path, s.uri, push=lambda k, v: self._push(rt, k, v),
-                          ended=lambda reason: self.mgr.end(s, reason), log=lambda m: log("%s: %s" % (s.console, m)),
-                          poll_s=1.0 / max(5, min(60, float(self.cfg.get("poll_hz", 25)))), gui=s.tag)
+        self._link_up(s, rt, values)
+        threading.Thread(target=rt.link.poll_loop, name="poll-%d" % s.slot, daemon=True).start()
+        threading.Thread(target=rt.link.set_loop, name="set-%d" % s.slot, daemon=True).start()
+        if rt.atoms is not None:
+            threading.Thread(target=rt.atoms.loop, name="atoms-%d" % s.slot, daemon=True).start()
+        threading.Thread(target=self._ui_stdout, args=(s, rt), daemon=True).start()
+        log("console %s: %s opened by %s (display :%d, %dx%d from %s%s)" % (s.console, s.uri, s.user, disp, *rt.size_ui,
+                                                                          rt.size_source, ", fixed" if rt.fixed else ""))
+
+    def _console_view(self, s, rt):
+        """VST3 / CLAP: the console's parameters, values and state, read BEFORE the plugin is created -> (values,
+        preamble lines). LV2: (None, []) — its ports are read after `ready`, as before 0.1.4."""
+        if not is_native(s.uri):
+            return None, []
         try:
             values = rt.link.describe()
         except LookupError as e:
             raise RuntimeError(str(e))
-        rt.link.apply_values(values)
-        rt.atoms = lk.AtomLink(s.console_ip, s.element_id, push_line=lambda t: self._line(rt, t),
-                               log=lambda m: log("%s: %s" % (s.console, m)), poll_s=rt.link.poll_s,
-                               gui=s.tag, path=s.element_path)
-        for w in rt.early:                            # atoms written by the interface before it said ready
-            rt.atoms.from_ui(w)
+        return values, preamble(rt.link.params, values, rt.link.fetch_state())
+
+    def _link_up(self, s, rt, values):
+        """After `ready`. VST3 / CLAP: the host holds the console's values (preamble) and its instance the console's
+        state — nothing is pushed, only what changes from now on (rule 2 of native_fmt.h, on this side too); no atoms.
+        LV2: every port value pushed once, then atoms (unchanged)."""
+        if is_native(s.uri):
+            rt.link.baseline(values)
+        else:
+            try:
+                values = rt.link.describe()
+            except LookupError as e:
+                raise RuntimeError(str(e))
+            rt.link.apply_values(values)
+            rt.atoms = lk.AtomLink(s.console_ip, s.element_id, push_line=lambda t: self._line(rt, t),
+                                   log=lambda m: log("%s: %s" % (s.console, m)), poll_s=rt.link.poll_s,
+                                   gui=s.tag, path=s.element_path)
+            for w in rt.early:                        # atoms written by the interface before it said ready
+                rt.atoms.from_ui(w)
         rt.early = []
-        threading.Thread(target=rt.link.poll_loop, name="poll-%d" % s.slot, daemon=True).start()
-        threading.Thread(target=rt.link.set_loop, name="set-%d" % s.slot, daemon=True).start()
-        threading.Thread(target=rt.atoms.loop, name="atoms-%d" % s.slot, daemon=True).start()
-        threading.Thread(target=self._ui_stdout, args=(s, rt), daemon=True).start()
-        log("console %s: %s opened by %s (display :%d, %dx%d from %s%s)" % (s.console, s.uri, s.user, disp, *rt.size_ui,
-                                                                          rt.size_source, ", fixed" if rt.fixed else ""))
 
     def _wait_ready(self, p, early=None, geoms=None):
         """First line of the interface: `ready W H` or `err code text`. Atom lines (`u`, `a`) written before it —
@@ -400,15 +465,93 @@ class Launcher:
         log("console %s: %s closed (%s)" % (s.console, s.uri, reason))
 
 
+def library_files(roots=None, depth=3):
+    """CLAP files and VST3 bundles of the library: [(root, path relative to it, signature)], hidden entries skipped,
+    a vendor folder or two deep (as the console's host scans them, host/src/plugin.rs scan). The signature changes
+    when the item is replaced (mtime and size of the entry and of the binaries a bundle holds)."""
+    out = []
+    for root, ext in roots or ((CLAP_PATH, ".clap"), (VST3_PATH, ".vst3")):
+        def walk(rel, d):
+            try:
+                names = sorted(os.listdir(os.path.join(root, rel) if rel else root))
+            except OSError:
+                return
+            for n in names:
+                if n.startswith("."):
+                    continue
+                r = os.path.join(rel, n) if rel else n
+                full = os.path.join(root, r)
+                if n.endswith(ext) and len(n) > len(ext):
+                    try:
+                        st = os.stat(full)
+                        sig = [st.st_mtime, st.st_size]
+                        bins = os.path.join(full, "Contents", "x86_64-linux")
+                        if os.path.isdir(bins):
+                            for b in sorted(os.listdir(bins)):
+                                bs = os.stat(os.path.join(bins, b))
+                                sig += [b, bs.st_mtime, bs.st_size]
+                    except OSError:
+                        continue
+                    out.append((root, r, tuple(sig)))
+                elif d > 0 and os.path.isdir(full):
+                    walk(r, d - 1)
+        walk("", depth)
+    return out
+
+
+def parse_listing(text, fmt=None):
+    """JSON lines of `bobi_ui_host list` / `list-file` -> (plugins {uri: {name, external, format}}, unusable {uri:
+    {reason, missing}}). A line that is not a JSON object with a string uri is ignored; a VST3 / CLAP line must carry a
+    URI of its own format (a plugin cannot announce itself under another file's name)."""
+    plugins, unusable = {}, {}
+    for line in text.splitlines():
+        try:
+            j = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(j, dict) or not isinstance(j.get("uri"), str):
+            continue
+        uri = j["uri"]
+        if fmt and not uri.startswith(fmt + ":"):
+            continue
+        if j.get("usable"):
+            plugins[uri] = {"name": str(j.get("name") or uri)[:200], "external": bool(j.get("external")),
+                            "format": fmt or "lv2"}
+        else:
+            unusable[uri] = {"reason": j.get("reason"), "missing": j.get("missing")}
+    return plugins, unusable
+
+
 class Catalog:
     """Plugins whose interface can be shown, listed by bobi_ui_host IN its sandbox; re-read when the library
-    changes (mtime of the LV2 folder, checked at most every 30 s)."""
+    changes (mtime of the LV2, CLAP and VST3 folders, checked at most every 30 s). LV2: one `list` for the whole
+    folder. CLAP / VST3: one `list-file` PER FILE (each plugin is loaded and instantiated to know whether its editor
+    can be shown: a plugin that crashes takes only its own line with it), kept per file until the file changes."""
 
     def __init__(self):
         self.data = {"plugins": {}, "unusable": {}, "error": None}
         self.mtime = None
         self.t = 0.0
         self.lock = threading.Lock()
+        self.files = {}                 # (root, rel) -> (signature, plugins, unusable)
+
+    def _file(self, root, rel, sig):
+        k = (root, rel)
+        c = self.files.get(k)
+        if c and c[0] == sig:
+            return c[1], c[2]
+        fmt = "clap" if rel.endswith(".clap") else "vst3"
+        try:
+            out = subprocess.run([UI_HOST, "list-file", root, rel], capture_output=True, timeout=60,
+                                 env={"CLAP_PATH": CLAP_PATH, "VST3_PATH": VST3_PATH, "HOME": "/nonexistent",
+                                      "DISPLAY": ""})
+            plugins, unusable = parse_listing(out.stdout.decode("utf-8", "replace"), fmt)
+            if out.returncode != 0 and not plugins:
+                unusable["%s:%s" % (fmt, rel)] = {"reason": "list_failed_%d" % out.returncode, "missing": None}
+        except (OSError, subprocess.TimeoutExpired) as e:
+            plugins, unusable = {}, {"%s:%s" % (fmt, rel): {"reason": "list_failed", "missing": str(e)[:120]}}
+        self.files[k] = (sig, plugins, unusable)
+        return plugins, unusable
 
     def get(self):
         now = time.monotonic()
@@ -416,26 +559,27 @@ class Catalog:
             if now - self.t < 30 and self.mtime is not None:
                 return self.data
             self.t = now
-            try:
-                m = max(os.stat(LV2_PATH).st_mtime, *[os.stat(os.path.join(LV2_PATH, d)).st_mtime
-                                                       for d in os.listdir(LV2_PATH)] or [0])
-            except OSError:
-                m = 0
+            m = []
+            for base in (LV2_PATH, CLAP_PATH, VST3_PATH):
+                try:
+                    m.append(max([os.stat(base).st_mtime] + [os.stat(os.path.join(base, d)).st_mtime
+                                                             for d in os.listdir(base)]))
+                except OSError:
+                    m.append(0)
             if m == self.mtime:
                 return self.data
             self.mtime = m
             try:
                 out = subprocess.run([UI_HOST, "list"], env={"LV2_PATH": LV2_PATH}, capture_output=True, timeout=60)
-                plugins, unusable = {}, {}
-                for line in out.stdout.decode("utf-8", "replace").splitlines():
-                    try:
-                        j = json.loads(line)
-                    except ValueError:
-                        continue
-                    if j.get("usable"):
-                        plugins[j["uri"]] = {"name": j.get("name") or j["uri"], "external": bool(j.get("external"))}
-                    else:
-                        unusable[j["uri"]] = {"reason": j.get("reason"), "missing": j.get("missing")}
+                plugins, unusable = parse_listing(out.stdout.decode("utf-8", "replace"))
+                seen = set()
+                for root, rel, sig in library_files():
+                    seen.add((root, rel))
+                    fp, fu = self._file(root, rel, sig)
+                    plugins.update(fp)
+                    unusable.update(fu)
+                for k in [k for k in self.files if k not in seen]:
+                    del self.files[k]                 # removed from the library
                 self.data = {"plugins": plugins, "unusable": unusable, "error": None if out.returncode == 0
                              else "list_failed_%d" % out.returncode}
             except (OSError, subprocess.TimeoutExpired) as e:

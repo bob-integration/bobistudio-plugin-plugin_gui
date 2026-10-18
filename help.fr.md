@@ -1,7 +1,7 @@
-# Interfaces natives LV2
+# Interfaces natives des plugins
 
-Ce plugin montre l'**interface graphique fournie par un plugin LV2 lui-même** (x42, LSP, ZamComp…) dans la
-page d'une console audio, à la demande. Il ne livre aucun plugin : il affiche ceux de la bibliothèque
+Ce plugin montre l'**interface graphique fournie par un plugin lui-même** — LV2 (x42, LSP, ZamComp…), VST3 ou
+CLAP (Surge XT, Dragonfly…) — dans la page d'une console audio, à la demande. Il ne livre aucun plugin : il affiche ceux de la bibliothèque
 installée par **Réglages → Signal → Plugins audio**.
 
 ## Déployer
@@ -42,6 +42,20 @@ un conteneur de ce plugin est joignable et sait afficher ce plugin. Droit requis
   de x42, remise à zéro) circulent aussi, dans les deux sens. Quand un plugin en envoie plus que le débit
   prévu (1 Mio/s par interface), seuls les plus récents de chaque sorte sont montrés : un spectre peut sauter
   des images, jamais la console.
+
+## VST3 et CLAP
+
+L'éditeur d'un VST3 ou d'un CLAP fait partie du plugin : le conteneur crée donc sa **propre instance** du plugin,
+sans audio, partie de l'**état** de celle de la console au moment de l'ouverture. Le son reste celui de la console ;
+les deux instances sont tenues au pas par les paramètres, dans les deux sens (un réglage fait dans la fiche, une
+scène rappelée se voient dans l'interface ; un geste dans l'interface part vers la console et dans son journal).
+
+- Ce que le plugin change de lui-même suit aussi : un **changement de type d'effet** (Surge XT) remet les
+  réglages de l'effet à leurs valeurs, que la fiche reprend — que le type ait été changé dans l'interface ou dans la
+  fiche.
+- Ce que le plugin garde hors de ses paramètres (un réglage interne, un fichier chargé) n'est pas transmis : seule
+  l'instance de la console fait foi. Un préréglage choisi dans l'interface passe par ses paramètres.
+- Un menu déroulant plus grand que l'interface est coupé au bord du panneau.
 
 ## Ce qui ne marche pas
 

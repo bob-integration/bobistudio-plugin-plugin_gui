@@ -1,6 +1,7 @@
-# Native LV2 interfaces
+# Native plugin interfaces
 
-This plugin shows the **graphical interface supplied by an LV2 plugin itself** (x42, LSP, ZamComp…) in an
+This plugin shows the **graphical interface supplied by a plugin itself** — LV2 (x42, LSP, ZamComp…), VST3 or CLAP
+(Surge XT, Dragonfly…) — in an
 audio console's page, on demand. It ships no plugin: it shows those of the library installed through
 **Settings → Signal → Audio plugins**.
 
@@ -39,6 +40,19 @@ container of this plugin is reachable and can show that plugin. Right needed: op
 - The **messages** a plugin exchanges with its interface (LSP curves and spectra, x42 EBU R128 readings, reset)
   flow too, both ways. When a plugin sends more than the planned rate (1 MiB/s per interface), only the newest
   of each kind are shown: a spectrum may skip frames, the console never does.
+
+## VST3 and CLAP
+
+The editor of a VST3 or a CLAP plugin is part of the plugin: the container therefore creates its **own instance** of
+the plugin, without audio, starting from the **state** of the console's instance at opening time. The sound stays the
+console's; both instances are kept in step through the parameters, both ways (a setting made in the fiche, a recalled
+scene show in the interface; a gesture in the interface goes to the console and its journal).
+
+- What the plugin changes by itself follows too: an **effect-type change** (Surge XT) resets the effect's settings,
+  and the fiche takes them — whether the type was changed in the interface or in the fiche.
+- What the plugin keeps outside its parameters (an internal setting, a loaded file) is not carried over: the
+  console's instance is the reference. A preset chosen in the interface goes through its parameters.
+- A drop-down menu larger than the interface is cut at the panel's edge.
 
 ## What does not work
 

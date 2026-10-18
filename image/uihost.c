@@ -6,8 +6,12 @@
  * own sandboxed host. Everything goes through CONTROL PORTS, as text lines on stdin / stdout, relayed by the
  * plugin_gui service to the console's control API (/set, /plugins/params).
  *
- *   bobi_ui_host list                    plugins that have an interface we can show (JSON lines), in the sandbox
- *   bobi_ui_host run <plugin-uri> <home> show it on $DISPLAY, in the sandbox
+ *   bobi_ui_host list                    LV2 plugins that have an interface we can show (JSON lines), in the sandbox
+ *   bobi_ui_host list-file <root> <rel>  the plugins of ONE .clap file / .vst3 bundle (rel under root), JSON lines with
+ *                                        their console URI and whether their editor can be shown, in the sandbox
+ *   bobi_ui_host run <plugin-uri> <home> show it on $DISPLAY, in the sandbox — an LV2 URI, or `vst3:<rel>#<class>` /
+ *                                        `clap:<rel>#<id>` (vst3_gui.h, clap_gui.h: the plugin's OWN instance, never
+ *                                        processing, kept in step with the console's — native_fmt.h)
  *   bobi_ui_host confine <rw[:rw…]> <program> [args…]
  *                                        sandbox for the display stack (Xvfb, x11vnc), then execv(program)
  *   bobi_ui_host probe <home>            sandbox, then what a hostile interface would try (JSON verdict)
@@ -31,6 +35,12 @@
  *           a <symbol> <base64>    an atom the interface wrote to the plugin's atom input port <symbol>
  *           err <code> <text>      fatal: no_plugin | no_ui | needs_feature | display | instantiate | sandbox
  * Atoms may be written by the interface before `ready` (patch:Get at instantiation): the service keeps those lines.
+ *
+ * run, VST3 / CLAP (native_fmt.h): no `u`, `a`, `r` lines (no atoms), and a PREAMBLE first on stdin —
+ *   stdin   d <symbol> <min> <max> <flags> <value>   a parameter as the console has it (bounds, PLUG_PF_*, value)
+ *           s <base64> | s -                         the console's state of the instance (ends the preamble)
+ *   stdout  w <symbol> <float> is a CONSOLE value (VST3: plain, or the step index of a stepped parameter); the plugin's
+ *           own prints go to stderr (stdout is moved away from it: a stray printf would corrupt the protocol).
  */
 #include "sandbox.h"
 #include <math.h>
@@ -190,6 +200,10 @@ static inline int sz_extent(const SzRect *r, int n, int *w, int *h) {
 static inline int sz_source(int w, int h, int req_w, int req_h) {
     return (req_w > 0 && w == req_w && h == req_h) ? SZ_RESIZE : SZ_X11;
 }
+
+/* ------------------------------------------------------------------ VST3 and CLAP editors (pure: hooks, below) */
+#include "vst3_gui.h"
+#include "clap_gui.h"
 
 #ifndef PROBE_ONLY
 /* ------------------------------------------------------------------ URID map (in process: no atom crosses) */
@@ -655,17 +669,87 @@ static int run(const char *uri, const char *home) {
     XCloseDisplay(g_dpy);
     return 0;
 }
+
+/* ------------------------------------------------------------------ VST3 / CLAP: the X11 side of native_fmt.h */
+static unsigned long x_win_create(int w, int h) {
+    g_win = XCreateSimpleWindow(g_dpy, DefaultRootWindow(g_dpy), 0, 0, (unsigned)w, (unsigned)h, 0, 0, 0x1e1e1e);
+    XStoreName(g_dpy, g_win, "bobi native interface");
+    XSelectInput(g_dpy, g_win, SubstructureNotifyMask);
+    XMapWindow(g_dpy, g_win);
+    XSync(g_dpy, False);
+    return (unsigned long)g_win;
+}
+static void x_win_resize(int w, int h) { XResizeWindow(g_dpy, g_win, (unsigned)w, (unsigned)h); XFlush(g_dpy); }
+static int x_win_measure(int *w, int *h) {
+    Window r, parent, *kids = NULL;
+    unsigned n = 0;
+    if (!XQueryTree(g_dpy, g_win, &r, &parent, &kids, &n)) return 0;
+    SzRect *rc = n ? calloc(n, sizeof *rc) : NULL;
+    int m = 0, found;
+    for (unsigned i = 0; rc && i < n; i++) {
+        XWindowAttributes wa;
+        if (!XGetWindowAttributes(g_dpy, kids[i], &wa)) continue;
+        rc[m++] = (SzRect){ wa.x, wa.y, wa.width, wa.height, wa.map_state == IsViewable && wa.class == InputOutput };
+    }
+    if (kids) XFree(kids);
+    found = sz_extent(rc, m, w, h);
+    free(rc);
+    return found;
+}
+static int x_win_fd(void) { return ConnectionNumber(g_dpy); }
+static int x_win_pump(void) {
+    int changed = 0;
+    while (XPending(g_dpy)) {
+        XEvent e;
+        XNextEvent(g_dpy, &e);
+        if (e.type == ConfigureNotify || e.type == MapNotify || e.type == UnmapNotify || e.type == CreateNotify
+            || e.type == DestroyNotify || e.type == ReparentNotify) changed = 1;
+    }
+    return changed;
+}
+static void *x_dl_open(const char *p) { return dlopen(p, RTLD_NOW | RTLD_LOCAL); }
+static void *x_dl_sym(void *h, const char *n) { return dlsym(h, n); }
+static int x_ignore(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }   /* a window gone between query and read */
+static const NHost X_HOST = { x_win_create, x_win_resize, x_win_measure, x_win_fd, x_win_pump, x_dl_open, x_dl_sym, now_s };
+
+static int run_native(const char *uri, const char *home) {
+    g_nf_t0 = now_s();
+    g_nf_debug = getenv("BOBI_UI_DEBUG") && getenv("BOBI_UI_DEBUG")[0] == '1';
+    if (apply_ui_sandbox(home)) return 3;
+    nf_protocol_apart();
+    g_nh = &X_HOST;
+    if (nf_preamble(0) < 0) return 0;                  /* service gone before the plugin was even created */
+    g_dpy = XOpenDisplay(NULL);
+    if (!g_dpy) { nf_say("err display cannot open the display\n"); return 5; }
+    XSetErrorHandler(x_ignore);
+    int rc = !strncmp(uri, "vst3:", 5) ? v3_run(uri, 0) : cl_run(uri, 0);
+    fflush(g_out);
+    _exit(rc);                                         /* a toolkit's static destructors are not ours to run */
+}
+
+static int list_file(const char *root, const char *rel) {
+    if (apply_ui_sandbox("/nonexistent")) return 3;
+    nf_protocol_apart();
+    g_nh = &X_HOST;
+    size_t n = strlen(rel);
+    int rc = n > 5 && !strcmp(rel + n - 5, ".clap") ? cl_list(root, rel)
+           : n > 5 && !strcmp(rel + n - 5, ".vst3") ? v3_list(root, rel) : 2;
+    fflush(g_out);
+    _exit(rc);
+}
 #endif
 
 int main(int argc, char **argv) {
     const char *cmd = argc > 1 ? argv[1] : "";
 #ifndef PROBE_ONLY
     if (!strcmp(cmd, "list")) return list_uis();
-    if (!strcmp(cmd, "run") && argc == 4) return run(argv[2], argv[3]);
+    if (!strcmp(cmd, "run") && argc == 4)
+        return !strncmp(argv[2], "vst3:", 5) || !strncmp(argv[2], "clap:", 5) ? run_native(argv[2], argv[3]) : run(argv[2], argv[3]);
+    if (!strcmp(cmd, "list-file") && argc == 4) return list_file(argv[2], argv[3]);
 #endif
     if (!strcmp(cmd, "confine") && argc >= 4) return confine(argv[2], argv + 3);
     if (!strcmp(cmd, "probe") && argc == 3) return probe(argv[2], 0);
     if (!strcmp(cmd, "probe-control") && argc == 3) return probe(argv[2], 1);
-    fprintf(stderr, "usage: bobi_ui_host list | run <uri> <home> | confine <rw[:rw]> <prog> [args] | probe[-control] <home>\n");
+    fprintf(stderr, "usage: bobi_ui_host list | list-file <root> <rel> | run <uri> <home> | confine <rw[:rw]> <prog> [args] | probe[-control] <home>\n");
     return 2;
 }

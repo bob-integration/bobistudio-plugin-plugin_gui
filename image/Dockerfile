@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 BOBI SAS, France
-# Image « bobi-gui » — interfaces NATIVES des plugins LV2 de la console audio (plugin plugin_gui).
+# Image « bobi-gui » — interfaces NATIVES des plugins LV2, VST3 et CLAP de la console audio (plugin plugin_gui).
 #
 # FINE COUCHE par-dessus l'image compute EXACTE (FROM bobi-compute:<ver>), comme compute-gpu :
 #   · bobi-compute et la console n'en reçoivent RIEN (la pile graphique n'alourdit aucun autre conteneur) ;
@@ -13,7 +13,8 @@
 #
 # Contenu : Xvfb + x11vnc (affichage virtuel et capture), libsuil (chargeur d'interfaces), Mesa llvmpipe
 # (OpenGL logiciel : DPF / robtk / LSP), et l'hôte d'interface bobi_ui_host compilé ici (étage builder :
-# les paquets -dev ne vont pas dans l'image).
+# les paquets -dev ne vont pas dans l'image). VST3 et CLAP (0.1.3) : aucun paquet de plus — leurs API sont écrites
+# à la main dans vst3_gui.h / clap_gui.h (comme l'hôte de la console), les plugins sont chargés par dlopen.
 #
 # Build (contexte = racine du dépôt, comme les autres _IMAGES ; node_only : construite sur le nœud qui
 # portera le conteneur, l'image de base bobi-compute:<ver> y est déjà) :
@@ -24,7 +25,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc libc6-dev pkg-config liblilv-dev libsuil-dev libx11-dev lv2-dev linux-libc-dev \
  && rm -rf /var/lib/apt/lists/*
-COPY plugins/plugin_gui/image/uihost.c plugins/plugin_gui/image/sandbox.h plugins/plugin_gui/image/atom_wire.h /src/
+COPY plugins/plugin_gui/image/uihost.c plugins/plugin_gui/image/sandbox.h plugins/plugin_gui/image/atom_wire.h plugins/plugin_gui/image/native_fmt.h plugins/plugin_gui/image/vst3_gui.h plugins/plugin_gui/image/clap_gui.h /src/
 RUN gcc -O2 -Wall -o /src/bobi_ui_host /src/uihost.c $(pkg-config --cflags --libs lilv-0 suil-0 x11) -lm \
  && strip /src/bobi_ui_host
 
