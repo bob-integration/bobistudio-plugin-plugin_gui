@@ -5,12 +5,14 @@
     :8082 (control, joined by the orchestrator only — never a VNC port on the network)
       GET  /status            sessions, catalog size, limits                      (manifest: read_endpoints)
       GET  /catalog           plugins whose interface can be shown {uri: {name, external}}   (read_endpoints)
-      POST /open              {console, console_ip, element, path, uri, user} -> {sid, w, h, replaced}
+      POST /open              {console, console_ip, element, path, uri, user, tag} -> {sid, w, h, replaced}
       POST /heartbeat         {sid, console} -> {ok} | 410 {closed}
       POST /close             {sid, console}
+      POST /lookup            {sid, console} -> {ok, user, tag, element, path, uri} | 404: lets a newly active
+                              controller rebuild a binding its HA replica did not have (app/native_gui.py)
       GET  /view?sid=&console=    the picture (src/rfb.py wire format), HTTP/1.0 close-delimited
       POST /input?sid=&console=   pointer / keyboard events (src/rfb.py)
-    The last five are NOT declared in the manifest: the generic plugin proxy refuses them; they are reached only
+    The last six are NOT declared in the manifest: the generic plugin proxy refuses them; they are reached only
     through the orchestrator's /api/containers/<console>/native-gui/… routes (app/native_gui.py), which check the
     session, the right (plugins.operate) and the console, and set `console` / `console_ip` themselves.
     :8080 metrics {fps: 0, sessions, …}
@@ -21,6 +23,7 @@ Per session, started at /open and stopped at close / heartbeat loss / replacemen
 """
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -49,10 +52,42 @@ UI_UID, DISPLAY_UID = 64991, 64992
 READY_TIMEOUT_S = 15.0
 X11VNC_OPTS = ["-defer", "5", "-wait", "5", "-nonap"]   # ~25 ms -> ~14 ms gesture to picture (prototype)
 VIEW_IDLE_S = 1.0
+TAG_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
 def log(msg):
     print("plugin_gui: %s" % msg, flush=True)
+
+
+# Files an interface toolkit must find ALREADY THERE to remember anything. LSP (1.2.21, measured on dell-1 on
+# 2026-10-18 with strace from the host): when its donation dialog is closed it wants to save its global
+# configuration, and its save starts by OPENING THE EXISTING FILE for reading — absent, it gives up without a word
+# (mkdir, lstat ENOENT, open ENOENT, nothing written). On a desktop the file exists from an earlier version; in a
+# fresh home it never does, so the dialog came back at every opening. An empty file is enough: LSP reads it, then
+# writes its whole configuration (3.8 kB, `lsp_plugins_version`) and the dialog is not shown again for that version.
+SEED_FILES = (".config/lsp-plugins/lsp-plugins.cfg",)
+
+
+def seed_home(home, uid, files=SEED_FILES):
+    """Creates the missing SEED_FILES (empty, owned by the interface uid) and their folders. Never overwrites."""
+    made = []
+    for rel in files:
+        p = os.path.join(home, rel)
+        if os.path.exists(p):
+            continue
+        d = os.path.dirname(p)
+        parts = os.path.relpath(d, home).split(os.sep)
+        for i in range(1, len(parts) + 1):
+            sub = os.path.join(home, *parts[:i])
+            if not os.path.isdir(sub):
+                os.mkdir(sub, 0o755)
+                os.chown(sub, uid, uid)
+        with open(p, "a"):
+            pass
+        os.chown(p, uid, uid)
+        os.chmod(p, 0o644)
+        made.append(rel)
+    return made
 
 
 class Runtime:
@@ -155,14 +190,15 @@ class Launcher:
         threading.Thread(target=rt.cap.run, name="cap-%d" % s.slot, daemon=True).start()
         rt.link = lk.Link(s.console_ip, s.element_id, s.element_path, s.uri, push=lambda k, v: self._push(rt, k, v),
                           ended=lambda reason: self.mgr.end(s, reason), log=lambda m: log("%s: %s" % (s.console, m)),
-                          poll_s=1.0 / max(5, min(60, float(self.cfg.get("poll_hz", 25)))))
+                          poll_s=1.0 / max(5, min(60, float(self.cfg.get("poll_hz", 25)))), gui=s.tag)
         try:
             values = rt.link.describe()
         except LookupError as e:
             raise RuntimeError(str(e))
         rt.link.apply_values(values)
         rt.atoms = lk.AtomLink(s.console_ip, s.element_id, push_line=lambda t: self._line(rt, t),
-                               log=lambda m: log("%s: %s" % (s.console, m)), poll_s=rt.link.poll_s)
+                               log=lambda m: log("%s: %s" % (s.console, m)), poll_s=rt.link.poll_s,
+                               gui=s.tag, path=s.element_path)
         for w in rt.early:                            # atoms written by the interface before it said ready
             rt.atoms.from_ui(w)
         rt.early = []
@@ -363,6 +399,7 @@ class Service:
         os.makedirs(HOME, exist_ok=True)
         os.chown(HOME, UI_UID, UI_UID)
         os.chmod(HOME, 0o700)
+        seed_home(HOME, UI_UID)
         os.makedirs("/tmp/.X11-unix", exist_ok=True)
         os.chmod("/tmp/.X11-unix", 0o1777)
         threading.Thread(target=self._reaper, name="reaper", daemon=True).start()
@@ -407,9 +444,10 @@ class Service:
                 return 400, {"error": "bad_request"}
             if body["uri"] not in self.catalog.get()["plugins"]:
                 return 404, {"error": "no_native_ui", "uri": body["uri"]}
+            tag = body.get("tag") if isinstance(body.get("tag"), str) and TAG_RE.match(body["tag"]) else ""
             try:
                 s, replaced = self.mgr.open(console, body["console_ip"], body["element"], body["path"], body["uri"],
-                                            str(body.get("user") or "?"))
+                                            str(body.get("user") or "?"), tag=tag)
             except ss.Busy:
                 return 503, {"error": "busy", "max_sessions": self.mgr.max_sessions}
             except Exception as e:                                    # noqa: BLE001
@@ -424,6 +462,12 @@ class Service:
             return 410, {"ok": False, "closed": self.mgr.closed_info(sid, console) or {"reason": "unknown"}}
         if path == "/close":
             return 200, {"ok": self.mgr.close(sid, console)}
+        if path == "/lookup":
+            s = self.mgr.get(sid, console)
+            if s is None:
+                return 404, {"ok": False}
+            return 200, {"ok": True, "user": s.user, "tag": s.tag, "element": s.element_id, "path": s.element_path,
+                         "uri": s.uri}
         return 404, {"error": "not_found"}
 
     # -- streams

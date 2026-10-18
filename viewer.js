@@ -19,7 +19,7 @@
   const P = "plugin.plugin_gui.";
   const T = (k, fb) => { const v = window.I18N && window.I18N[P + k]; return (v && v !== P + k) ? v : fb; };
   const fmt = (s, o) => String(s).replace(/\{(\w+)\}/g, (m, k) => (o && o[k] != null ? o[k] : m));
-  const HB_MS = 3000, HDR = 14, TAP_HOLD_MS = 90, TAP_SLOP = 4;
+  const HB_MS = 3000, HDR = 14, TAP_HOLD_MS = 90, TAP_SLOP = 4, LOST_AFTER_MS = 20000;
   const REASONS = {
     closed: "Interface fermée.", replaced: "Fermée : {by} a ouvert {name} sur cette console.",
     heartbeat: "Fermée : la page ne donnait plus signe de vie.", ui_closed: "Le plugin a fermé son interface.",
@@ -133,9 +133,14 @@
       }
       retry();
     }
+    // The picture stream breaks when the orchestrator restarts or another controller takes over (HA): keep trying
+    // as long as the container may still hold the session (it stops it 15 s after the last heartbeat), then give
+    // up. The new controller rebuilds the binding from its table or from the container (app/native_gui.py).
     function retry() {
       if (st.ended) return;
-      if (++st.retries > 3) return end({ reason: "lost" });
+      const now = Date.now();
+      if (!st.retries++) st.lostAt = now;
+      if (now - st.lostAt > LOST_AFTER_MS) return end({ reason: "lost" });
       msg.hidden = false; msg.textContent = T("reconnecting", "Liaison interrompue, reprise…");
       setTimeout(() => { if (!st.ended) view(); }, 1000);
     }

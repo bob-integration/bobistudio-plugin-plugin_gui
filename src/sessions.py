@@ -14,6 +14,8 @@ Rules decided by the operator (2026-10-18), enforced HERE and nowhere else:
 
 A session is addressed by (sid, console key) TOGETHER: the sid is a random 128-bit token, and the console key is
 set by the orchestrator from the route it checked the rights on — a sid presented for another console is unknown.
+The sid is a SECRET: it is never listed (/status shows the session's `tag`, which is not). The `tag` is given by
+the orchestrator at /open; the console journals the operator's sets under it (app/native_gui.py, 2026-10-18).
 """
 import secrets
 import threading
@@ -30,10 +32,10 @@ class Busy(Exception):
 
 class Session:
     __slots__ = ("sid", "console", "console_ip", "element_id", "element_path", "uri", "user", "slot", "created",
-                 "last_hb", "state", "closed", "rt")
+                 "last_hb", "state", "closed", "rt", "tag")
 
-    def __init__(self, sid, console, console_ip, element_id, element_path, uri, user, slot, now):
-        self.sid, self.console, self.console_ip = sid, console, console_ip
+    def __init__(self, sid, console, console_ip, element_id, element_path, uri, user, slot, now, tag=""):
+        self.sid, self.console, self.console_ip, self.tag = sid, console, console_ip, tag
         self.element_id, self.element_path, self.uri, self.user = element_id, element_path, uri, user
         self.slot, self.created, self.last_hb = slot, now, now
         self.state = "starting"        # starting -> open -> closed
@@ -41,7 +43,7 @@ class Session:
         self.rt = None                 # launcher's runtime (processes, threads): opaque here
 
     def public(self, now):
-        return {"sid": self.sid, "console": self.console, "element": self.element_id, "uri": self.uri,
+        return {"tag": self.tag, "console": self.console, "element": self.element_id, "uri": self.uri,
                 "user": self.user, "state": self.state, "age_s": round(now - self.created, 1),
                 "heartbeat_age_s": round(now - self.last_hb, 1), "slot": self.slot}
 
@@ -82,7 +84,7 @@ class SessionManager:
             self.tombs.pop(sid, None)
 
     # -- API
-    def open(self, console, console_ip, element_id, element_path, uri, user):
+    def open(self, console, console_ip, element_id, element_path, uri, user, tag=""):
         """-> (session, replaced) ; `replaced` = what was closed on this console ({uri, element, user}) or None.
         Raises Busy, or the launcher's exception (the session is then forgotten, the previous one stays closed:
         the operator asked for the new one, the old one is not resurrected behind his back)."""
@@ -100,7 +102,7 @@ class SessionManager:
             else:
                 busy = False
                 s = Session(secrets.token_urlsafe(16), console, console_ip, element_id, element_path, uri, user,
-                            slot, now)
+                            slot, now, tag=tag)
                 self.by_sid[s.sid] = s
                 self.by_console[console] = s
         if prev is not None:

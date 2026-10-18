@@ -5,9 +5,12 @@ ATOMS (AtomLink, 2026-10-18: meters, curves, patch:Get / patch:Set — POST /plu
 
     console -> interface   GET /plugins/params?id=<element>&values=1 every POLL_S: the current value of every port
                            (inputs set elsewhere — fiche, scene, macro — and outputs: meters, gain reduction)
-    interface -> console   POST /set {sets:[{path: <element path>.params.values.<symbol>, value}]}: the same path
-                           the fiche writes, so the console bounds it, stores it in its document and its journal
-                           of scenes / tool memories sees it like any other setting
+    interface -> console   POST /set {sets:[{path: <element path>.params.values.<symbol>, value}], gui: <tag>}: the
+                           same path the fiche writes, so the console bounds it, stores it in its document and its
+                           journal of scenes / tool memories sees it like any other setting. `gui` = the session's
+                           tag (not secret, given by the orchestrator): the console groups the operator's sets of one
+                           gesture into ONE event under it, which the orchestrator's operations journal attributes to
+                           the user who opened the session (2026-10-18). Same field in /plugins/atoms (patch:Set).
 
 Never in the console's audio thread: the console answers both from its control threads (nice 10).
 
@@ -35,8 +38,9 @@ class Link:
     """`push(symbol, value)` writes a line to the interface; `ended(reason)` tells the session it must stop."""
 
     def __init__(self, console_ip, element_id, element_path, uri, push, ended, *, log=None, http=None,
-                 clock=time.monotonic, poll_s=POLL_S):
+                 clock=time.monotonic, poll_s=POLL_S, gui=""):
         self.base = "http://%s:8082" % console_ip
+        self.gui = gui or ""
         self.eid, self.path, self.uri = element_id, element_path, uri
         self.push, self.ended, self.log = push, ended, log or (lambda m: None)
         self.http = http or _http
@@ -136,7 +140,10 @@ class Link:
             sets = [{"path": "%s.params.values.%s" % (self.path, k), "value": v} for k, v in batch.items()]
             t0 = time.monotonic()
             try:
-                st, r = self.http("POST", self.base + "/set", {"sets": sets})
+                body = {"sets": sets}
+                if self.gui:
+                    body["gui"] = self.gui
+                st, r = self.http("POST", self.base + "/set", body)
             except Exception as e:                                    # noqa: BLE001
                 st, r = 0, {"error": str(e)}
             self.last_set_ms = round((time.monotonic() - t0) * 1e3, 2)
@@ -171,8 +178,10 @@ class AtomLink:
     `push_line(text)` writes one line to the interface. The session is `sid` (empty = ask the console for a new one);
     losing an answer (error, timeout) may lose table definitions: the session is then restarted on both sides ("r")."""
 
-    def __init__(self, console_ip, element_id, push_line, *, log=None, http=None, clock=time.monotonic, poll_s=POLL_S):
+    def __init__(self, console_ip, element_id, push_line, *, log=None, http=None, clock=time.monotonic, poll_s=POLL_S,
+                 gui="", path=""):
         self.base = "http://%s:8082" % console_ip
+        self.gui, self.path = gui or "", path or ""
         self.eid, self.push_line, self.log = element_id, push_line, log or (lambda m: None)
         self.http = http or _http
         self.clock, self.poll_s = clock, poll_s
@@ -273,6 +282,8 @@ class AtomLink:
                     return
                 urids, msgs, self.urids, self.msgs, self.queued = self.urids, self.msgs, {}, [], 0
             body = {"id": self.eid, "s": self.sid, "urids": urids, "msgs": msgs}
+            if self.gui and msgs:
+                body["gui"], body["path"] = self.gui, self.path
             t0 = self.clock()
             try:
                 st, r = self.http("POST", self.base + "/plugins/atoms", body)
