@@ -8,7 +8,8 @@
  *
  *   bobi_ui_host list                    LV2 plugins that have an interface we can show (JSON lines), in the sandbox
  *   bobi_ui_host list-file <root> <rel>  the plugins of ONE .clap file / .vst3 bundle (rel under root), JSON lines with
- *                                        their console URI and whether their editor can be shown, in the sandbox
+ *                                        their console URI and whether their editor can be shown, in the sandbox, on
+ *                                        $DISPLAY when set (a VST3 editor may need it in createView: `no_display`)
  *   bobi_ui_host run <plugin-uri> <home> show it on $DISPLAY, in the sandbox — an LV2 URI, or `vst3:<rel>#<class>` /
  *                                        `clap:<rel>#<id>` (vst3_gui.h, clap_gui.h: the plugin's OWN instance, never
  *                                        processing, kept in step with the console's — native_fmt.h)
@@ -731,9 +732,11 @@ static int list_file(const char *root, const char *rel) {
     if (apply_ui_sandbox("/nonexistent")) return 3;
     nf_protocol_apart();
     g_nh = &X_HOST;
+    const char *dn = getenv("DISPLAY");      /* a VST3 editor may need it in createView (vst3_gui.h v3_list) */
+    if (dn && dn[0] && (g_dpy = XOpenDisplay(NULL))) XSetErrorHandler(x_ignore);   /* opened in the sandbox, as `run` */
     size_t n = strlen(rel);
     int rc = n > 5 && !strcmp(rel + n - 5, ".clap") ? cl_list(root, rel)
-           : n > 5 && !strcmp(rel + n - 5, ".vst3") ? v3_list(root, rel) : 2;
+           : n > 5 && !strcmp(rel + n - 5, ".vst3") ? v3_list(root, rel, g_dpy != NULL) : 2;
     fflush(g_out);
     _exit(rc);
 }

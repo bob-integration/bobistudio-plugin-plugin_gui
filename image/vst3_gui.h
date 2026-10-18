@@ -540,8 +540,11 @@ static int v3_buses(V3P comp, int dir, V3AudioBuffers *b) {
     }
     return n;
 }
-/* the console's arrangement (vst3.rs make): stereo main buses asked, what the plugin keeps otherwise; then active */
-static int v3_activate(V3Gui *g) {
+/* the console's arrangement (vst3.rs make): stereo main buses asked, what the plugin keeps otherwise, then
+ * setupProcessing — BEFORE the state is given, as the console does (vst3.rs: make, then restore_state, then activate).
+ * LSP 1.2.35 applies a restored state at once and divides by its sample rate: given the state before setupProcessing,
+ * GOTT Compressor Stereo died of SIGFPE (dell-1, 2026-10-18; without a state it opened). 1 set up, 0 not. */
+static int v3_setup(V3Gui *g) {
     g->proc = v3_query(g->comp, V3_AUDIO_PROCESSOR);
     if (!g->proc) return 0;
     for (int c = 0; c < V3_CH; c++) {
@@ -565,8 +568,12 @@ static int v3_activate(V3Gui *g) {
     g_v3_nib = v3_buses(g->comp, 0, g_v3_ib);
     g_v3_nob = v3_buses(g->comp, 1, g_v3_ob);
     V3Setup su = { 0 /* realtime */, 0 /* 32-bit */, V3_FRAMES, 48000.0 };
-    if (pr->setup_processing(g->proc, &su) != V3_OK || c->set_active(g->comp, 1) != V3_OK) return 0;
-    pr->set_processing(g->proc, 1);
+    return pr->setup_processing(g->proc, &su) == V3_OK;
+}
+/* then active (vst3.rs activate), once the editor is attached; 0 when not set up or refused */
+static int v3_activate(V3Gui *g, int set_up) {
+    if (!set_up || !g->proc || V3VT(g->comp, V3Component)->set_active(g->comp, 1) != V3_OK) return 0;
+    V3VT(g->proc, V3Processor)->set_processing(g->proc, 1);
     return 1;
 }
 static void v3_deactivate(V3Gui *g) {
@@ -760,6 +767,7 @@ static int v3_run(const char *uri, int in_fd) {
     g.f.apply = v3_apply; g.f.current = v3_current; g.f.idle = v3_idle; g.f.batch_end = v3_batch_end;
     g_v3_fmt = &g.f;
     if (v3_instance(&g, factory, cid, err, sizeof err)) { nf_say("err instantiate %s\n", err); return 6; }
+    int set_up = v3_setup(&g);
     int restored = v3_restore(&g);
     __atomic_store_n(&g_v3_restart, 0, __ATOMIC_RELEASE);     /* raised by the restore itself */
     v3_params(&g);
@@ -776,7 +784,7 @@ static int v3_run(const char *uri, int in_fd) {
     g.f.fixed = v->can_resize(g.view) != V3_OK;
     unsigned long win = g_nh->win_create(g.f.req_w > 0 ? g.f.req_w : 320, g.f.req_h > 0 ? g.f.req_h : 200);
     if (v->attached(g.view, (void *)(uintptr_t)win, V3_PLATFORM_X11) != V3_OK) { nf_say("err instantiate editor refused its window\n"); v3_teardown(&g); return 6; }
-    g.active = v3_activate(&g);
+    g.active = v3_activate(&g, set_up);
     __atomic_store_n(&g_v3_restart, 0, __ATOMIC_RELEASE);
     if (!restored) nf_initial_values(&g.f);
     fprintf(stderr, "bobi_ui_host: VST3 %s, %s controller, state %s, %s\n", uri, g.separate ? "separate" : "single",
@@ -788,8 +796,13 @@ static int v3_run(const char *uri, int in_fd) {
     return rc;
 }
 
-/* `list-file <root> <rel>` for a .vst3 bundle: one JSON line per audio class (uri as the console writes it). */
-static int v3_list(const char *root, const char *rel) {
+/* `list-file <root> <rel>` for a .vst3 bundle: one JSON line per audio class (uri as the console writes it).
+ * `display`: 1 when an X display is open in this process. Some editors are built by createView() itself and need the
+ * display THERE, not at attached(): LSP (1.2.35) opens its toolkit's display in createView and returns NULL without
+ * one (« [ERR] Can not open display ») — measured on dell-1 on 2026-10-18: its 128 VST3 classes all listed `no_ui` by
+ * a catalog run with DISPLAY="", all usable with a display (GOTT Compressor Stereo opened at 959 x 795). So no view
+ * without a display is NOT a verdict: `no_display` (the service retries), never `no_ui`. */
+static int v3_list(const char *root, const char *rel, int display) {
     char bundle[1400], err[512] = "";
     snprintf(bundle, sizeof bundle, "%s/%s", root, rel);
     V3P factory = v3_factory(bundle, err, sizeof err);
@@ -799,7 +812,7 @@ static int v3_list(const char *root, const char *rel) {
     }
     const V3Factory *f = V3VT(factory, V3Factory);
     int32_t n = f->count_classes(factory);
-    for (int32_t i = 0; i < n && i < 256; i++) {
+    for (int32_t i = 0; i < n && i < 4096; i++) {   /* LSP 1.2.35: 396 classes (198 + 198 controllers); 256 cut 70 */
         V3ClassInfo ci;
         memset(&ci, 0, sizeof ci);
         if (f->get_class_info(factory, i, &ci) != V3_OK || strncmp(ci.category, V3_AUDIO_MODULE_CLASS, sizeof ci.category)) continue;
@@ -815,7 +828,7 @@ static int v3_list(const char *root, const char *rel) {
         if (v3_instance(&g, factory, ci.cid, err, sizeof err)) reason = "instantiate_failed";
         else {
             V3P view = V3VT(g.ctrl, V3Controller)->create_view(g.ctrl, "editor");
-            if (!view) reason = "no_ui";
+            if (!view) reason = display ? "no_ui" : "no_display";
             else {
                 if (V3VT(view, V3View)->is_platform_type_supported(view, V3_PLATFORM_X11) != V3_OK) reason = "no_ui";
                 v3_release(view);

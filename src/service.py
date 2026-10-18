@@ -522,40 +522,117 @@ def parse_listing(text, fmt=None):
     return plugins, unusable
 
 
+# The catalog's own display (0.1.6): never a session's (DISPLAY_BASE + slot). A VST3 editor may be built by createView()
+# itself and need a display THERE: LSP 1.2.35 returns no view without one, and a catalog listed with DISPLAY="" called
+# its 198 editors `no_ui` (measured on dell-1, 2026-10-18; image/vst3_gui.h v3_list). Small screen: nothing is shown.
+CATALOG_DISPLAY = DISPLAY_BASE - 1
+CATALOG_SCREEN = "640x480x24"
+# One `list-file`: LSP's VST3 bundle builds its 198 editors one by one, ~0.4 s each with llvmpipe (51 s measured for
+# 128 of them on dell-1) — the former 60 s killed it before the end.
+LIST_FILE_TIMEOUT_S = 300
+# Reasons that are not a verdict on the plugin: never kept, the file is listed again at the next look (30 s).
+TRANSIENT_REASONS = ("no_display",)
+
+
+class CatalogDisplay:
+    """A confined Xvfb for `list-file` (same `confine` as a session's display), started at the first VST3 bundle a scan
+    has to list and stopped at the end of that scan — by the scan's own thread, which outlives it (the sandbox sets
+    PR_SET_PDEATHSIG: see Spawner). Nothing runs while no bundle changes."""
+
+    def __init__(self, n=CATALOG_DISPLAY):
+        self.n, self.p, self.dir = n, None, "%s/catalog" % RUN
+
+    def name(self):
+        """':N' once the server answers, '' when it cannot be started (said in the log; `no_display` follows)."""
+        if self.p is not None and self.p.poll() is None:
+            return ":%d" % self.n
+        self.p = None
+        sock = "/tmp/.X11-unix/X%d" % self.n
+        try:
+            shutil.rmtree(self.dir, ignore_errors=True)
+            os.makedirs(self.dir, mode=0o750)
+            os.chown(self.dir, DISPLAY_UID, DISPLAY_UID)
+            for stale in (sock, "/tmp/.X%d-lock" % self.n):
+                try:
+                    os.unlink(stale)
+                except OSError:
+                    pass
+            with open(self.dir + "/display.log", "ab") as xlog:
+                self.p = subprocess.Popen([UI_HOST, "confine", "/tmp:" + self.dir, XVFB, ":%d" % self.n, "-screen", "0",
+                                           CATALOG_SCREEN, "-nolisten", "tcp", "-nolisten", "local", "-noreset"],
+                                          stdout=xlog, stderr=subprocess.STDOUT, env={"PATH": "/usr/bin:/bin"},
+                                          start_new_session=True)
+            t_end = time.monotonic() + 5
+            while not os.path.exists(sock):
+                if time.monotonic() > t_end or self.p.poll() is not None:
+                    raise RuntimeError("display_failed")
+                time.sleep(0.02)
+            return ":%d" % self.n
+        except (OSError, RuntimeError) as e:
+            log("catalog: no display for the VST3 editors (%s)" % e)
+            self.stop()
+            return ""
+
+    def stop(self):
+        p, self.p = self.p, None
+        if p is None:
+            return
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(2)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 class Catalog:
     """Plugins whose interface can be shown, listed by bobi_ui_host IN its sandbox; re-read when the library
     changes (mtime of the LV2, CLAP and VST3 folders, checked at most every 30 s). LV2: one `list` for the whole
     folder. CLAP / VST3: one `list-file` PER FILE (each plugin is loaded and instantiated to know whether its editor
-    can be shown: a plugin that crashes takes only its own line with it), kept per file until the file changes."""
+    can be shown: a plugin that crashes takes only its own line with it), kept per file until the file changes.
+    A VST3 bundle is listed on the catalog's display (CatalogDisplay). A scan can take minutes (LSP): it never holds
+    a caller — get() answers what is known while another thread scans, and the scan publishes as it goes (what the
+    cache already knows first, then each file listed)."""
 
-    def __init__(self):
+    def __init__(self, run=subprocess.run, display=None):
         self.data = {"plugins": {}, "unusable": {}, "error": None}
         self.mtime = None
         self.t = 0.0
         self.lock = threading.Lock()
         self.files = {}                 # (root, rel) -> (signature, plugins, unusable)
+        self.run = run
+        self.display = display if display is not None else CatalogDisplay()
+        self.scanning = False
 
     def _file(self, root, rel, sig):
+        """-> (plugins, unusable, kept): kept False when a line is not a verdict (TRANSIENT_REASONS)."""
         k = (root, rel)
         c = self.files.get(k)
         if c and c[0] == sig:
-            return c[1], c[2]
+            return c[1], c[2], True
         fmt = "clap" if rel.endswith(".clap") else "vst3"
+        env = {"CLAP_PATH": CLAP_PATH, "VST3_PATH": VST3_PATH, "HOME": "/nonexistent", "DISPLAY": ""}
+        if fmt == "vst3":
+            env.update(DISPLAY=self.display.name(), LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe")
         try:
-            out = subprocess.run([UI_HOST, "list-file", root, rel], capture_output=True, timeout=60,
-                                 env={"CLAP_PATH": CLAP_PATH, "VST3_PATH": VST3_PATH, "HOME": "/nonexistent",
-                                      "DISPLAY": ""})
+            out = self.run([UI_HOST, "list-file", root, rel], capture_output=True, timeout=LIST_FILE_TIMEOUT_S, env=env)
             plugins, unusable = parse_listing(out.stdout.decode("utf-8", "replace"), fmt)
             if out.returncode != 0 and not plugins:
                 unusable["%s:%s" % (fmt, rel)] = {"reason": "list_failed_%d" % out.returncode, "missing": None}
         except (OSError, subprocess.TimeoutExpired) as e:
             plugins, unusable = {}, {"%s:%s" % (fmt, rel): {"reason": "list_failed", "missing": str(e)[:120]}}
-        self.files[k] = (sig, plugins, unusable)
-        return plugins, unusable
+        kept = not any(u.get("reason") in TRANSIENT_REASONS for u in unusable.values())
+        if kept:
+            self.files[k] = (sig, plugins, unusable)
+        return plugins, unusable, kept
 
     def get(self):
-        now = time.monotonic()
-        with self.lock:
+        if not self.lock.acquire(blocking=False):
+            return self.data                          # a scan is running in another thread
+        try:
+            now = time.monotonic()
             if now - self.t < 30 and self.mtime is not None:
                 return self.data
             self.t = now
@@ -569,22 +646,40 @@ class Catalog:
             if m == self.mtime:
                 return self.data
             self.mtime = m
+            self.scanning = True
             try:
-                out = subprocess.run([UI_HOST, "list"], env={"LV2_PATH": LV2_PATH}, capture_output=True, timeout=60)
+                out = self.run([UI_HOST, "list"], env={"LV2_PATH": LV2_PATH}, capture_output=True, timeout=60)
                 plugins, unusable = parse_listing(out.stdout.decode("utf-8", "replace"))
-                seen = set()
-                for root, rel, sig in library_files():
-                    seen.add((root, rel))
-                    fp, fu = self._file(root, rel, sig)
+                error = None if out.returncode == 0 else "list_failed_%d" % out.returncode
+                files = library_files()
+                todo, retry = [], False
+                for root, rel, sig in files:          # what the cache knows: published at once
+                    c = self.files.get((root, rel))
+                    if c and c[0] == sig:
+                        plugins.update(c[1])
+                        unusable.update(c[2])
+                    else:
+                        todo.append((root, rel, sig))
+                self.data = {"plugins": dict(plugins), "unusable": dict(unusable), "error": error}
+                for root, rel, sig in todo:
+                    fp, fu, kept = self._file(root, rel, sig)
+                    retry = retry or not kept
                     plugins.update(fp)
                     unusable.update(fu)
+                    self.data = {"plugins": dict(plugins), "unusable": dict(unusable), "error": error}
+                seen = set((root, rel) for root, rel, _ in files)
                 for k in [k for k in self.files if k not in seen]:
                     del self.files[k]                 # removed from the library
-                self.data = {"plugins": plugins, "unusable": unusable, "error": None if out.returncode == 0
-                             else "list_failed_%d" % out.returncode}
+                if retry:
+                    self.mtime = None                 # listed again at the next look
             except (OSError, subprocess.TimeoutExpired) as e:
                 self.data = {"plugins": {}, "unusable": {}, "error": "list_failed: %s" % e}
+            finally:
+                self.display.stop()
+                self.scanning = False
             return self.data
+        finally:
+            self.lock.release()
 
 
 class Service:
@@ -631,6 +726,7 @@ class Service:
                                atoms=rt.atoms.status() if rt.atoms else None)
             c = self.catalog.data
             st.update(version=self.version, catalog_count=len(c["plugins"]), catalog_error=c["error"],
+                      catalog_scanning=self.catalog.scanning,
                       uptime_s=round(time.monotonic() - self.t0))
             return 200, st
         if path == "/catalog":
