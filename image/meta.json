@@ -1,8 +1,11 @@
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "date": "2026-10-18",
-  "image_tag": "bobi-gui:0.1.0",
+  "image_tag": "bobi-gui:0.1.1",
   "changes": {
+    "Atomes LV2 (0.1.1)": [
+      "bobi_ui_host transporte les messages LV2 « atom » dans les deux sens (atom_wire.h, même représentation et même parcours que plugins/audio_console/src/atom_wire.py) : ce que le plugin écrit sur ses ports atome de sortie est montré à l'interface (port_event, atom:eventTransfer) ; ce que l'interface écrit sur le port atome d'entrée (patch:Get au démarrage, patch:Set, remise à zéro de l'EBU R128) part vers la console. Les URID sont traduits par des tables de SESSION (une par sens, URI envoyée une fois), chaque atome parcouru défensivement (tailles, profondeur, identifiants inconnus : refusé entier). Débit montant plafonné à 256 Kio/s."
+    ],
     "Création de l'image (0.1.0)": [
       "Fine couche FROM bobi-compute (BASE_IMAGE réécrit au staging vers l'image_tag compute courant, comme compute-gpu) : Xvfb, x11vnc, xkb, libsuil, Mesa llvmpipe (OpenGL logiciel : DPF, robtk, LSP), libGLU et les bibliothèques X client des interfaces ; bobi_ui_host compilé dans un étage builder (les paquets -dev ne vont pas dans l'image).",
       "Mesuré sur dell-1 le 2026-10-18 : bobi-gui 540 Mo dont 234 Mo de couche propre au-dessus de bobi-compute:0.63 (306 Mo). Le prototype estimait la pile graphique à 349 Mo : noVNC + websockify (111 Mo) ne sont pas embarqués — l'image part re-encodée par le service, relayée par l'orchestrateur.",

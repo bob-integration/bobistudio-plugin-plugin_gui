@@ -24,7 +24,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc libc6-dev pkg-config liblilv-dev libsuil-dev libx11-dev lv2-dev linux-libc-dev \
  && rm -rf /var/lib/apt/lists/*
-COPY plugins/plugin_gui/image/uihost.c plugins/plugin_gui/image/sandbox.h /src/
+COPY plugins/plugin_gui/image/uihost.c plugins/plugin_gui/image/sandbox.h plugins/plugin_gui/image/atom_wire.h /src/
 RUN gcc -O2 -Wall -o /src/bobi_ui_host /src/uihost.c $(pkg-config --cflags --libs lilv-0 suil-0 x11) -lm \
  && strip /src/bobi_ui_host
 

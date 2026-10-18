@@ -69,6 +69,9 @@ class Runtime:
         self.dir = None
         self.frames = 0
         self.bytes = 0
+        self.atoms = None               # AtomLink (src/link.py)
+        self.wlock = threading.Lock()   # one writer at a time on the interface's stdin (values and atoms threads)
+        self.early = []                 # lines the interface wrote before `ready` (patch:Get at instantiation)
 
 
 class Spawner:
@@ -137,7 +140,7 @@ class Launcher:
         rt.ui = self._spawn(rt, [UI_HOST, "run", s.uri, HOME], env=env, stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         threading.Thread(target=self._ui_stderr, args=(s, rt.ui), daemon=True).start()
-        ready = self._wait_ready(rt.ui)
+        ready = self._wait_ready(rt.ui, rt.early)
         if not ready[0]:
             raise RuntimeError(ready[1])
         rt.size = ready[1]
@@ -158,13 +161,20 @@ class Launcher:
         except LookupError as e:
             raise RuntimeError(str(e))
         rt.link.apply_values(values)
+        rt.atoms = lk.AtomLink(s.console_ip, s.element_id, push_line=lambda t: self._line(rt, t),
+                               log=lambda m: log("%s: %s" % (s.console, m)), poll_s=rt.link.poll_s)
+        for w in rt.early:                            # atoms written by the interface before it said ready
+            rt.atoms.from_ui(w)
+        rt.early = []
         threading.Thread(target=rt.link.poll_loop, name="poll-%d" % s.slot, daemon=True).start()
         threading.Thread(target=rt.link.set_loop, name="set-%d" % s.slot, daemon=True).start()
+        threading.Thread(target=rt.atoms.loop, name="atoms-%d" % s.slot, daemon=True).start()
         threading.Thread(target=self._ui_stdout, args=(s, rt), daemon=True).start()
         log("console %s: %s opened by %s (display :%d, %dx%d)" % (s.console, s.uri, s.user, disp, *rt.size))
 
-    def _wait_ready(self, p):
-        """First line of the interface: `ready W H` or `err code text`."""
+    def _wait_ready(self, p, early=None):
+        """First line of the interface: `ready W H` or `err code text`. Atom lines (`u`, `a`) written before it —
+        an interface asks the plugin for its state as it starts — are kept in `early` (at most 256)."""
         t_end = time.monotonic() + READY_TIMEOUT_S
         buf = b""
         while time.monotonic() < t_end:
@@ -186,15 +196,27 @@ class Launcher:
                 return True, (int(line[1]), int(line[2]))
             if line[:1] == ["size"]:
                 continue
+            if line[:1] in (["u"], ["a"]) and early is not None and len(early) < 256:
+                early.append(line[:3])
+                continue
             if line[:1] == ["err"]:
                 return False, "ui_" + (line[1] if len(line) > 1 else "error")
         return False, "ui_timeout"
 
     def _push(self, rt, sym, v):
-        try:
-            rt.ui.stdin.write(("v %s %.9g\n" % (sym, v)).encode())
-        except (OSError, ValueError, AttributeError):
-            pass
+        self._line(rt, "v %s %.9g" % (sym, v))
+
+    def _line(self, rt, text):
+        """One line to the interface. Two threads write (values, atoms): a line longer than PIPE_BUF is not written
+        atomically by the kernel, so they take turns."""
+        data = (text + "\n").encode()
+        with rt.wlock:
+            try:
+                ui = rt.ui
+                if ui is not None:
+                    ui.stdin.write(data)
+            except (OSError, ValueError, AttributeError):
+                pass
 
     def _ui_stdout(self, s, rt):
         f = rt.ui.stdout
@@ -207,10 +229,15 @@ class Launcher:
             if not c:
                 break
             buf += c
+            if len(buf) > (1 << 20) and b"\n" not in buf:
+                buf = b""                                 # a line longer than any atom we accept: dropped
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 w = line.decode("utf-8", "replace").split()
-                if len(w) == 3 and w[0] == "w":
+                if len(w) == 3 and w[0] in ("u", "a"):
+                    if rt.atoms is not None:
+                        rt.atoms.from_ui(w)
+                elif len(w) == 3 and w[0] == "w":
                     try:
                         rt.link.from_ui(w[1], float(w[2]))
                     except ValueError:
@@ -235,6 +262,8 @@ class Launcher:
             return
         if rt.link:
             rt.link.stop()
+        if rt.atoms:
+            rt.atoms.stop()
         if rt.ui and rt.ui.poll() is None:
             try:
                 rt.ui.stdin.write(b"q\n")              # clean teardown (LSP saves its configuration)
@@ -259,7 +288,7 @@ class Launcher:
                     os.killpg(p.pid, signal.SIGKILL)
                 except OSError:
                     pass
-        rt.cap = rt.link = rt.ui = None              # the session, its link and its capture form a cycle: break it
+        rt.cap = rt.link = rt.ui = rt.atoms = None   # the session, its links and its capture form a cycle: break it
         import gc
         gc.collect()                                  # the framebuffer (9 MB) goes now, not at the next GC pass
         if rt.dir:
@@ -358,7 +387,8 @@ class Service:
                 if rt and rt.link:
                     row.update(size=list(rt.size), frames=rt.frames, bytes=rt.bytes, viewer=bool(rt.viewer),
                                sets=rt.link.sets_posted, polls=rt.link.polls, pushed=rt.link.pushed, link_errors=rt.link.errors,
-                               last_set_ms=rt.link.last_set_ms)
+                               last_set_ms=rt.link.last_set_ms,
+                               atoms=rt.atoms.status() if rt.atoms else None)
             c = self.catalog.data
             st.update(version=self.version, catalog_count=len(c["plugins"]), catalog_error=c["error"],
                       uptime_s=round(time.monotonic() - self.t0))

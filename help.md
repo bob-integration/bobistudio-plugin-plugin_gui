@@ -29,11 +29,12 @@ container of this plugin is reachable and can show that plugin. Right needed: op
 - **Close** stops everything. Without it, the interface stops by itself 15 s after the page went away (tab
   closed, iPad asleep).
 - Settings made in the native interface go through the console like those of the fiche.
+- The **messages** a plugin exchanges with its interface (LSP curves and spectra, x42 EBU R128 readings, reset)
+  flow too, both ways. When a plugin sends more than the planned rate (1 MiB/s per interface), only the newest
+  of each kind are shown: a spectrum may skip frames, the console never does.
 
 ## What does not work
 
-- **Graphs a plugin sends as messages** (LSP real-time curves, x42 fil4 spectrum) stay empty: the console
-  exchanges control ports only. Knobs, settings and meters work.
 - An interface that requires direct access to the plugin (instance-access) is not offered.
 - LSP plugins show their donation window when opened ("Greetings!"): close it with a tap on CLOSE.
 

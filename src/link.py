@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 BOBI SAS, France
-"""The interface <-> console link, by CONTROL PORTS only, through the console's control API (:8082).
+"""The interface <-> console link, through the console's control API (:8082): CONTROL PORTS (Link, below) and LV2
+ATOMS (AtomLink, 2026-10-18: meters, curves, patch:Get / patch:Set — POST /plugins/atoms).
 
     console -> interface   GET /plugins/params?id=<element>&values=1 every POLL_S: the current value of every port
                            (inputs set elsewhere — fiche, scene, macro — and outputs: meters, gain reduction)
@@ -15,6 +16,7 @@ can still carry the value from before. Pushing it back would make the knob jump:
 is NOT pushed back to it for HOLD_S, unless the console's value equals what was written (then it is acknowledged).
 """
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -142,6 +144,166 @@ class Link:
             if st != 200:
                 self.errors += 1
                 self.log("console refused %d setting(s): %s" % (len(sets), json.dumps(r)[:200]))
+
+    def stop(self):
+        with self.cond:
+            self.stopped = True
+            self.cond.notify_all()
+
+
+SYM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,47}$")
+URI_RE = re.compile(r"^[\x21-\x7e]{1,1024}$")
+B64_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
+DOWN_B64_MAX = (128 * 1024 + 2) // 3 * 4       # one atom towards the interface (console: PLUG_ATOM_REC_MAX_OUT)
+UP_B64_MAX = (16 * 1024 + 2) // 3 * 4          # one atom towards the plugin (console: PLUG_ATOM_REC_MAX_IN)
+UP_QUEUE_MAX = 96 * 1024                       # base64 waiting for the next exchange (console: REQ_MAX_B64)
+SESS_MAX = 4096
+
+
+class AtomLink:
+    """LV2 ATOMS between the plugin (in the console) and its interface (bobi_ui_host), both ways, through the console's
+    POST /plugins/atoms — the same direct path as the port values (container -> console on the cluster network). One
+    exchange per period (poll_hz), sooner when the interface has written something: it carries what the interface
+    wrote and brings back what the plugin wrote since the last one. Representation and session tables:
+    plugins/audio_console/src/atom_wire.py and image/atom_wire.h. Everything received is checked again here (symbol,
+    session id, URI, base64 and its size) before a line is written to the interface; bobi_ui_host walks the atom itself.
+
+    `push_line(text)` writes one line to the interface. The session is `sid` (empty = ask the console for a new one);
+    losing an answer (error, timeout) may lose table definitions: the session is then restarted on both sides ("r")."""
+
+    def __init__(self, console_ip, element_id, push_line, *, log=None, http=None, clock=time.monotonic, poll_s=POLL_S):
+        self.base = "http://%s:8082" % console_ip
+        self.eid, self.push_line, self.log = element_id, push_line, log or (lambda m: None)
+        self.http = http or _http
+        self.clock, self.poll_s = clock, poll_s
+        self.sid = ""
+        self.cond = threading.Condition()
+        self.urids, self.msgs, self.queued = {}, [], 0
+        self.stopped = False
+        self.none = False                 # the plugin has no atom port: nothing to exchange
+        self.c = {"exchanges": 0, "errors": 0, "resets": 0, "down_msgs": 0, "down_bytes": 0, "down_refused": 0,
+                  "up_msgs": 0, "up_bytes": 0, "up_dropped": 0, "up_refused": 0}
+        self.window = []                  # (time, base64 bytes received) of the last second
+        self.last_ms = None
+        self.console_stats = {}
+
+    # -- interface -> console
+    def from_ui(self, words):
+        """A `u` or `a` line of bobi_ui_host (split in at most 3 words). False when refused."""
+        if len(words) != 3:
+            self.c["up_refused"] += 1
+            return False
+        with self.cond:
+            if words[0] == "u":
+                try:
+                    i = int(words[1])
+                except ValueError:
+                    i = 0
+                if not 1 <= i <= SESS_MAX or not URI_RE.match(words[2]):
+                    self.c["up_refused"] += 1
+                    return False
+                self.urids[str(i)] = words[2]
+                return True
+            if words[0] == "a":
+                b = words[2]
+                if not SYM_RE.match(words[1]) or len(b) > UP_B64_MAX or len(b) % 4 or not B64_RE.match(b):
+                    self.c["up_refused"] += 1
+                    return False
+                if self.queued + len(b) > UP_QUEUE_MAX:
+                    self.c["up_dropped"] += 1            # the console is not keeping up: dropped, never waited for
+                    return False
+                self.msgs.append([words[1], b])
+                self.queued += len(b)
+                self.cond.notify()
+                return True
+        self.c["up_refused"] += 1
+        return False
+
+    # -- console -> interface
+    def apply(self, r):
+        """Answer of one exchange -> lines for the interface. Returns False when the plugin has no atom port."""
+        if not isinstance(r, dict):
+            return True
+        if r.get("ports") == [] or r.get("s") is None:
+            self.none = True
+            return False
+        s = r.get("s")
+        if not isinstance(s, str) or len(s) > 64:
+            return True
+        if r.get("reset") and self.sid:
+            self.push_line("r")                          # the console started a new session: forget both tables
+            self.c["resets"] += 1
+        self.sid = s
+        urids = r.get("urids") if isinstance(r.get("urids"), dict) else {}
+        for k in sorted(urids, key=lambda x: int(x) if str(x).isdigit() else 0)[:SESS_MAX]:
+            u = urids[k]
+            if str(k).isdigit() and 1 <= int(k) <= SESS_MAX and isinstance(u, str) and URI_RE.match(u):
+                self.push_line("u %d %s" % (int(k), u))
+            else:
+                self.c["down_refused"] += 1
+        got = 0
+        for m in r.get("msgs") if isinstance(r.get("msgs"), list) else []:
+            if not (isinstance(m, list) and len(m) == 2 and isinstance(m[0], str) and isinstance(m[1], str)
+                    and SYM_RE.match(m[0]) and len(m[1]) <= DOWN_B64_MAX and len(m[1]) % 4 == 0 and B64_RE.match(m[1])):
+                self.c["down_refused"] += 1
+                continue
+            self.push_line("a %s %s" % (m[0], m[1]))
+            self.c["down_msgs"] += 1
+            got += len(m[1])
+        self.c["down_bytes"] += got
+        now = self.clock()
+        self.window = [w for w in self.window if now - w[0] <= 1.0] + [(now, got)]
+        if isinstance(r.get("stats"), dict):
+            self.console_stats = r["stats"]
+        return True
+
+    def restart(self):
+        """An answer was lost: definitions may be lost with it. New session on both sides."""
+        if self.sid:
+            self.push_line("r")
+            self.c["resets"] += 1
+        self.sid = ""
+
+    def loop(self):
+        while not self.stopped:
+            with self.cond:
+                if not self.msgs:
+                    self.cond.wait(self.poll_s)
+                if self.stopped:
+                    return
+                urids, msgs, self.urids, self.msgs, self.queued = self.urids, self.msgs, {}, [], 0
+            body = {"id": self.eid, "s": self.sid, "urids": urids, "msgs": msgs}
+            t0 = self.clock()
+            try:
+                st, r = self.http("POST", self.base + "/plugins/atoms", body)
+            except Exception as e:                                    # noqa: BLE001
+                st, r = 0, {"error": str(e)[:200]}
+            self.last_ms = round((self.clock() - t0) * 1e3, 2)
+            self.c["exchanges"] += 1
+            if st == 200:
+                self.c["up_msgs"] += len(msgs)
+                self.c["up_bytes"] += sum(len(m[1]) for m in msgs)
+                if not self.apply(r):
+                    return                                            # no atom port on this plugin
+            else:
+                self.c["errors"] += 1
+                if self.c["errors"] in (1, 30) or self.c["errors"] % 600 == 0:
+                    self.log("atoms: console answered %s (%s)" % (st, (r or {}).get("error") if isinstance(r, dict) else ""))
+                self.restart()
+                time.sleep(0.5)
+            dt = self.poll_s - (self.clock() - t0)
+            if dt > 0 and not self.msgs:
+                with self.cond:
+                    if not self.msgs and not self.stopped:
+                        self.cond.wait(dt)
+
+    def status(self):
+        now = self.clock()
+        return dict(self.c, sid=bool(self.sid), none=self.none, last_ms=self.last_ms,
+                    down_b64_bytes_s=sum(w[1] for w in self.window if now - w[0] <= 1.0),
+                    console={k: self.console_stats.get(k) for k in ("out_msgs", "out_bytes", "rate_dropped", "in_msgs",
+                                                                     "in_full", "in_bad", "in_unknown_uri", "patch_set",
+                                                                     "rate_out_bytes_s", "host")})
 
     def stop(self):
         with self.cond:

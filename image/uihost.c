@@ -15,12 +15,17 @@
  *
  * run, protocol (one line each, '\n' terminated):
  *   stdin   v <symbol> <float>     a port value (input: set elsewhere; output: a measure)
+ *           u <id> <uri>           session id of the plugin -> interface atom table (atom_wire.h)
+ *           a <symbol> <base64>    an atom of the plugin's atom output port <symbol>, session ids: shown to the interface
+ *           r                      new session: both atom tables forgotten
  *           q                      close the interface cleanly (LSP writes its configuration then)
  *   stdout  ready <w> <h>          interface shown, widget size
  *           size <w> <h>           the interface resized itself
  *           w <symbol> <float>     the operator moved a control
+ *           u <id> <uri>           session id (= our URID) of the interface -> plugin table, before its first use
+ *           a <symbol> <base64>    an atom the interface wrote to the plugin's atom input port <symbol>
  *           err <code> <text>      fatal: no_plugin | no_ui | needs_feature | display | instantiate | sandbox
- * Atom messages written by the interface are counted and dropped (the console host has no atom transport).
+ * Atoms may be written by the interface before `ready` (patch:Get at instantiation): the service keeps those lines.
  */
 #include "sandbox.h"
 #include <math.h>
@@ -39,6 +44,7 @@
 #include <lv2/urid/urid.h>
 #include <lv2/instance-access/instance-access.h>
 #include <lv2/data-access/data-access.h>
+#include "atom_wire.h"
 #endif
 
 static void jstr(FILE *f, const char *s) {
@@ -258,12 +264,49 @@ static int list_uis(void) {
 }
 
 /* ------------------------------------------------------------------ run */
-typedef struct { char sym[64]; uint32_t index; } Port;
+enum { P_CONTROL = 0, P_ATOM_IN = 1, P_ATOM_OUT = 2 };
+typedef struct { char sym[64]; uint32_t index; int kind; } Port;
 static Port *g_ports;
 static uint32_t g_nports;
 static Display *g_dpy;
 static Window g_win;
-static unsigned long g_atoms_dropped;
+
+/* ---- atom transport (atom_wire.h). DOWN = plugin -> interface: session ids defined by the console ("u" lines),
+ * resolved to OUR URIDs. UP = interface -> plugin: the session id of a URID is our own URID (1..MAXURI), announced
+ * once per session with its URI ("u" line on stdout before the first message that uses it). "r" forgets both. */
+#define SESS_MAX 4096
+#define ATOM_IN_MAX (256 * 1024)          /* one atom towards the interface (console caps at 128 KiB) */
+#define ATOM_UP_MAX (16 * 1024)           /* one atom towards the plugin (= the console's input bound) */
+#define UP_RATE_BYTES_S (256 * 1024)
+static double now_s(void);
+static char *g_down[SESS_MAX + 1];
+static unsigned char g_announced[MAXURI + 1];
+static LV2_URID g_event_transfer;
+static uint8_t *g_abuf;                   /* ATOM_IN_MAX: decode / rewrite buffer */
+static char *g_b64;                       /* base64 of one up atom */
+static unsigned long g_up_sent, g_up_dropped, g_up_bad, g_down_shown, g_down_bad, g_up_bytes;
+static double g_up_t0;
+
+static const char *down_src(void *c, uint32_t id) { (void)c; return id >= 1 && id <= SESS_MAX ? g_down[id] : NULL; }
+static uint32_t local_dst(void *c, const char *uri) { (void)c; return urid_map(NULL, uri); }
+static const char *local_src(void *c, uint32_t id) { (void)c; return urid_unmap(NULL, id); }
+static int uri_ok(const char *u) {
+    size_t n = strlen(u);
+    if (!n || n > 1024) return 0;
+    for (; *u; u++) if ((unsigned char)*u < 0x21 || (unsigned char)*u > 0x7e) return 0;
+    return 1;
+}
+static uint32_t up_dst(void *c, const char *uri) {
+    (void)c;
+    LV2_URID u = urid_map(NULL, uri);
+    if (!u || u > SESS_MAX || !uri_ok(uri)) return 0;
+    if (!g_announced[u]) { printf("u %u %s\n", u, uri); g_announced[u] = 1; }
+    return u;
+}
+static void sess_reset(void) {
+    for (int i = 0; i <= SESS_MAX; i++) { free(g_down[i]); g_down[i] = NULL; }
+    memset(g_announced, 0, sizeof g_announced);
+}
 
 static const Port *port_by_sym(const char *s) {
     for (uint32_t i = 0; i < g_nports; i++) if (!strcmp(g_ports[i].sym, s)) return &g_ports[i];
@@ -276,14 +319,52 @@ static const Port *port_by_index(uint32_t idx) {
 
 static void ui_write(SuilController c, uint32_t port, uint32_t size, uint32_t proto, const void *buf) {
     (void)c;
+    const Port *p = port_by_index(port);
     if (proto == 0 && size == sizeof(float)) {
-        const Port *p = port_by_index(port);
         float v;
         memcpy(&v, buf, sizeof v);
-        if (p && isfinite(v)) { printf("w %s %.9g\n", p->sym, v); fflush(stdout); }
-    } else {
-        g_atoms_dropped++;
+        if (p && p->kind == P_CONTROL && isfinite(v)) { printf("w %s %.9g\n", p->sym, v); fflush(stdout); }
+        return;
     }
+    /* an atom for the plugin's atom INPUT port (patch:Get at start, patch:Set, a reset button…) */
+    if (proto != g_event_transfer || !p || p->kind != P_ATOM_IN || !buf || size < 8 || size > ATOM_UP_MAX) {
+        g_up_bad++;
+        return;
+    }
+    double t = now_s();
+    if (t - g_up_t0 >= 1.0) { g_up_t0 = t; g_up_bytes = 0; }
+    if (g_up_bytes + size > UP_RATE_BYTES_S) { g_up_dropped++; return; }
+    memcpy(g_abuf, buf, size);
+    if (aw_remap(g_abuf, size, ATOM_UP_MAX, local_src, up_dst, NULL) != AW_OK) { g_up_bad++; fflush(stdout); return; }
+    aw_b64_encode(g_abuf, size, g_b64);
+    printf("a %s %s\n", p->sym, g_b64);
+    fflush(stdout);
+    g_up_bytes += size;
+    g_up_sent++;
+}
+
+/* "a <symbol> <base64>" from the service: an atom of the plugin's atom OUTPUT port, for the interface */
+static void atom_down(SuilInstance *si, char *args) {
+    char *sp = strchr(args, ' ');
+    if (!sp) { g_down_bad++; return; }
+    *sp = 0;
+    const Port *p = port_by_sym(args);
+    const char *b = sp + 1;
+    long n = p && p->kind == P_ATOM_OUT ? aw_b64_decode(b, strlen(b), g_abuf, ATOM_IN_MAX) : -1;
+    if (n < 8 || aw_remap(g_abuf, (size_t)n, ATOM_IN_MAX, down_src, local_dst, NULL) != AW_OK) { g_down_bad++; return; }
+    suil_instance_port_event(si, p->index, (uint32_t)n, g_event_transfer, g_abuf);
+    g_down_shown++;
+}
+
+/* "u <id> <uri>": a session id of the DOWN table */
+static void sess_define(char *args) {
+    char *sp = strchr(args, ' ');
+    if (!sp) return;
+    *sp = 0;
+    long id = strtol(args, NULL, 10);
+    if (id < 1 || id > SESS_MAX || !uri_ok(sp + 1)) { g_down_bad++; return; }
+    free(g_down[id]);
+    g_down[id] = strdup(sp + 1);
 }
 static uint32_t ui_index(SuilController c, const char *sym) {
     (void)c;
@@ -336,16 +417,25 @@ static int run(const char *uri, const char *home) {
     int external = 0;
     const LilvUI *ui = pick_ui(w, p, &ui_type, &reason, &external);
     if (!ui) { printf("err %s %s\n", reason, uri); return 4; }
-    /* control ports by symbol: the only names that cross to the console (indexes stay here) */
-    LilvNode *c_ctl = lilv_new_uri(w, LV2_CORE__ControlPort);
+    /* control and atom ports by symbol: the only names that cross to the console (indexes stay here) */
+    LilvNode *c_ctl = lilv_new_uri(w, LV2_CORE__ControlPort), *c_atom = lilv_new_uri(w, LV2_ATOM__AtomPort),
+             *c_in = lilv_new_uri(w, LV2_CORE__InputPort);
     g_nports = 0;
     g_ports = calloc(lilv_plugin_get_num_ports(p) + 1, sizeof(Port));
     for (uint32_t i = 0; i < lilv_plugin_get_num_ports(p); i++) {
         const LilvPort *lp = lilv_plugin_get_port_by_index(p, i);
-        if (!lilv_port_is_a(p, lp, c_ctl)) continue;
+        int kind;
+        if (lilv_port_is_a(p, lp, c_ctl)) kind = P_CONTROL;
+        else if (lilv_port_is_a(p, lp, c_atom)) kind = lilv_port_is_a(p, lp, c_in) ? P_ATOM_IN : P_ATOM_OUT;
+        else continue;
         snprintf(g_ports[g_nports].sym, sizeof g_ports[g_nports].sym, "%s", lilv_node_as_string(lilv_port_get_symbol(p, lp)));
+        g_ports[g_nports].kind = kind;
         g_ports[g_nports++].index = i;
     }
+    g_event_transfer = urid_map(NULL, LV2_ATOM__eventTransfer);
+    g_abuf = malloc(ATOM_IN_MAX);
+    g_b64 = malloc(ATOM_UP_MAX / 3 * 4 + 8);
+    if (!g_abuf || !g_b64) { printf("err instantiate out of memory\n"); return 6; }
     g_dpy = XOpenDisplay(NULL);
     if (!g_dpy) { printf("err display cannot open the display\n"); return 5; }
     if (!external) {
@@ -401,34 +491,40 @@ static int run(const char *uri, const char *home) {
     fflush(stdout);
     const LV2UI_Idle_Interface *idle = suil_instance_extension_data(si, LV2_UI__idleInterface);
     LV2UI_Handle uh = suil_instance_get_handle(si);
-    char line[512];
+    /* stdin lines: an atom line is up to 4/3 of ATOM_IN_MAX; a longer line is dropped whole (skip to its end) */
+    size_t lcap = ATOM_IN_MAX / 3 * 4 + 1024;
+    char *line = malloc(lcap + 1);
+    if (!line) return 6;
     size_t len = 0;
-    int quit = 0;
+    int quit = 0, skipping = 0;
     double t_atom_log = now_s(), t_geom = now_s();
     while (!quit) {
         struct pollfd pf[2] = { { 0, POLLIN, 0 }, { ConnectionNumber(g_dpy), POLLIN, 0 } };
         poll(pf, 2, 1000 / 60);
         if (pf[0].revents & (POLLIN | POLLHUP)) {
-            ssize_t r = read(0, line + len, sizeof line - 1 - len);
+            ssize_t r = read(0, line + len, lcap - len);
             if (r <= 0) break;                         /* service gone: close */
             len += (size_t)r;
             line[len] = 0;
-            char *nl;
-            while ((nl = memchr(line, '\n', len))) {
+            char *nl, *s = line;
+            while ((nl = memchr(s, '\n', len - (size_t)(s - line)))) {
                 *nl = 0;
                 char sym[64];
                 float v;
-                if (line[0] == 'q') quit = 1;
-                else if (sscanf(line, "v %63s %f", sym, &v) == 2 && isfinite(v)) {
+                if (skipping) skipping = 0;            /* end of an over-long line */
+                else if (s[0] == 'q') quit = 1;
+                else if (s[0] == 'a' && s[1] == ' ') atom_down(si, s + 2);
+                else if (s[0] == 'u' && s[1] == ' ') sess_define(s + 2);
+                else if (s[0] == 'r' && s[1] == 0) sess_reset();
+                else if (sscanf(s, "v %63s %f", sym, &v) == 2 && isfinite(v)) {
                     const Port *pp = port_by_sym(sym);
-                    if (pp) suil_instance_port_event(si, pp->index, sizeof(float), 0, &v);
+                    if (pp && pp->kind == P_CONTROL) suil_instance_port_event(si, pp->index, sizeof(float), 0, &v);
                 }
-                size_t used = (size_t)(nl + 1 - line);
-                memmove(line, nl + 1, len - used);
-                len -= used;
-                line[len] = 0;
+                s = nl + 1;
             }
-            if (len >= sizeof line - 1) len = 0;      /* an over-long line: dropped */
+            len -= (size_t)(s - line);
+            memmove(line, s, len);
+            if (len >= lcap) { len = 0; skipping = 1; g_down_bad++; }   /* an over-long line: dropped */
         }
         if (idle && idle->idle(uh)) break;            /* the interface asked to close */
         if (xw) {
@@ -441,10 +537,12 @@ static int run(const char *uri, const char *home) {
             }
         }
         while (XPending(g_dpy)) { XEvent e; XNextEvent(g_dpy, &e); }
-        if (g_atoms_dropped && now_s() - t_atom_log > 60) {
-            fprintf(stderr, "bobi_ui_host: %lu atom message(s) from the interface dropped (no atom transport)\n", g_atoms_dropped);
+        if (now_s() - t_atom_log > 60) {
+            if (g_up_dropped || g_up_bad || g_down_bad)
+                fprintf(stderr, "bobi_ui_host: atoms in the last minute: %lu shown, %lu refused; %lu sent, %lu over the "
+                        "rate, %lu refused\n", g_down_shown, g_down_bad, g_up_sent, g_up_dropped, g_up_bad);
             t_atom_log = now_s();
-            g_atoms_dropped = 0;
+            g_down_shown = g_down_bad = g_up_sent = g_up_dropped = g_up_bad = 0;
         }
     }
     if (xw && xw->hide && !g_ext_closed) xw->hide(xw);

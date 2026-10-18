@@ -31,11 +31,13 @@ un conteneur de ce plugin est joignable et sait afficher ce plugin. Droit requis
 - **Fermer** arrête tout. Sans fermeture, l'interface s'arrête seule 15 s après que la page a disparu
   (onglet fermé, iPad en veille).
 - Les réglages faits dans l'interface native passent par la console au même titre que ceux de la fiche.
+- Les **messages** qu'un plugin échange avec son interface (courbes et spectres des LSP, mesures de l'EBU R128
+  de x42, remise à zéro) circulent aussi, dans les deux sens. Quand un plugin en envoie plus que le débit
+  prévu (1 Mio/s par interface), seuls les plus récents de chaque sorte sont montrés : un spectre peut sauter
+  des images, jamais la console.
 
 ## Ce qui ne marche pas
 
-- Les **graphes qu'un plugin envoie par messages** (courbes temps réel des LSP, spectre de x42 fil4) restent
-  vides : la console n'échange que les ports de contrôle. Boutons, réglages et mesures fonctionnent.
 - Une interface qui exige l'accès direct au plugin (instance-access) n'est pas proposée.
 - Les LSP affichent leur fenêtre de dons à l'ouverture (« Greetings! ») : la fermer d'un toucher sur CLOSE.
 
