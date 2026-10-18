@@ -21,6 +21,7 @@
 .bngui-btn:hover, .bngui-btn:focus-visible { border-color: var(--accent); color: var(--accent); }
 .bngui-btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .bngui-body { position: relative; flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--bg); -webkit-overflow-scrolling: touch; }
+.bngui-body--fit { overflow: hidden; }   /* fit mode: no scrollbar, or the fit and the scrollbar chase each other */
 .bngui-stage { display: inline-block; padding: var(--space-2, 0.5rem); }
 .bngui-canvas { display: block; touch-action: none; image-rendering: auto; outline: none; cursor: default;
   border: 1px solid var(--border-soft, var(--border)); }

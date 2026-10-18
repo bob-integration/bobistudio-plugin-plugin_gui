@@ -221,6 +221,9 @@
       sizeLbl.title = fmt(T("size_hint", "Taille de l'interface : {w} × {h} ({src})"), { w: (i && i.ui_w) || st.W, h: (i && i.ui_h) || st.H, src: src || "?" });
       bFit.setAttribute("aria-pressed", String(st.mode === "fit"));
       b11.setAttribute("aria-pressed", String(st.mode !== "fit" && st.zoom === 1));
+      // « Ajuster » never scrolls: a scrollbar appearing at 100 % shrank the room, the fit dropped to 95 %, the bar went
+      // away, the fit went back to 100 %… the picture flickered for ever (2026-10-18, operator's video, ZamDelay)
+      body.classList.toggle("bngui-body--fit", st.mode === "fit");
     }
     function setZoom(z, mode) {
       if (mode) st.mode = mode;
