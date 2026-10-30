@@ -6,7 +6,7 @@
   "image": "gui",
   "lv2_volume": true,
   "state_volume": true,
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Montre l'interface NATIVE des plugins LV2, VST3 et CLAP des consoles audio, à la demande, dans un panneau de la page de la console. Un conteneur sert toutes les consoles qui l'atteignent ; une seule interface ouverte à la fois par console. Réglage par les ports de contrôle et les messages LV2 (atomes : courbes, mesures, patch:Set) ; VST3 et CLAP par leurs paramètres, l'interface ayant sa propre instance du plugin (partie de l'état de celle de la console, sans audio) ; toujours à travers l'API de contrôle de la console : jamais dans son fil audio.",
   "badge": {
     "label": "Interfaces",
@@ -28,6 +28,7 @@
     "route": "/composition",
     "order": 51
   },
+  "_resources_mesure": "MÉMOIRE (relevée le 2026-10-30, dell-1 #1177, max_sessions 4 sessions) : 183 Mio pour une limite déclarée de 1536 (12 %). Le nombre d'interfaces OUVERTES au relevé n'est pas connu (non lu, pour ne pas interroger le conteneur) : chaque interface ouverte ajoute un affichage et sa capture. Méthode : `memory.current` du cgroup, tel que l'orchestrateur le relève à chaque tour sur l'agent (:8081/stats → champ `mem_used`), lu en lecture seule par GET /api/containers : 21 relevés à 10 s d'écart entre 13:17 et 13:21. La part shmem (bus MXL mappé, ≈ 1/5 sur decklink_io) n'est PAS disponible par cette voie ; la limite effectivement posée au conteneur (memory.max) non plus — le rapport est donc pris sur le chiffre DÉCLARÉ. ⚠ CONFIGURATION LÉGÈRE : ce relevé dit que CETTE configuration tient, pas que 1536 Mio paie une configuration pleine ; la limite n'a été ni baissée ni montée (chantier de documentation, 2026-10-30). À REMESURER sur une configuration pleine, en lisant memory.stat (anon / shmem / pgscan_direct) du cgroup, avant de toucher au chiffre.",
   "resources": {
     "cores": 2,
     "memory": 1536,
