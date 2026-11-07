@@ -6,7 +6,7 @@
   "image": "gui",
   "lv2_volume": true,
   "state_volume": true,
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Montre l'interface NATIVE des plugins LV2, VST3 et CLAP des consoles audio, à la demande, dans un panneau de la page de la console. Un conteneur sert toutes les consoles qui l'atteignent ; une seule interface ouverte à la fois par console. Réglage par les ports de contrôle et les messages LV2 (atomes : courbes, mesures, patch:Set) ; VST3 et CLAP par leurs paramètres, l'interface ayant sa propre instance du plugin (partie de l'état de celle de la console, sans audio) ; toujours à travers l'API de contrôle de la console : jamais dans son fil audio.",
   "badge": {
     "label": "Interfaces",
@@ -22,6 +22,7 @@
     {"src": "src/link.py", "dest": "plugin_gui/link.py"},
     {"src": "src/service.py", "dest": "plugin_gui/service.py"}
   ],
+  "environment": { "scope": "shared", "wanted_by": { "types": ["audio_console"] } },
   "nav": {
     "section": "composition",
     "label": "Composition",
