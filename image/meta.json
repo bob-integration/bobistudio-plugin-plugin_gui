@@ -1,8 +1,11 @@
 {
-  "version": "0.1.4",
-  "date": "2026-10-18",
-  "image_tag": "bobi-gui:0.1.4",
+  "version": "0.1.5",
+  "date": "2026-11-28",
+  "image_tag": "bobi-gui:0.1.5",
   "changes": {
+    "rebâtie sur bobi-compute:0.84.1 (0.1.5)": [
+      "Couche fine : elle hérite de la libmxl de sa base, bobi-compute:0.84.1 (libmxl release/v1.1 a45b647 + mxl-fabrics-demo-options)."
+    ],
     "Éditeurs VST3 de LSP (0.1.4)": [
       "`list-file` ouvre $DISPLAY quand il est posé (dans le bac à sable, comme `run`) : LSP construit son éditeur VST3 dans createView() avec l'affichage qu'il ouvre là, et sans affichage rendait NULL — ses 128 classes listées étaient marquées no_ui. Sans affichage, une vue absente est désormais `no_display` (pas un verdict), jamais `no_ui`.",
       "Paquet de plus de 256 classes listé en entier (LSP 1.2.35 : 396 classes, 198 effets ; borne 4096 comme la console).",
